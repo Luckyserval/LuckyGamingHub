@@ -1,0 +1,12 @@
+/target
+/config.json
+/calor.json
+/*.exe
+/*.zip
+/*.anterior
+/*.nuevo
+# Originales de las ilustraciones de Lucky: no hacen falta para compilar.
+/assets/lucky/*.webp
+/assets/lucky/cara.png
+/assets/lucky/dado.png
+__pycache__/

@@ -1,0 +1,36 @@
+﻿LuckyGamingHub
+
+Controla desde una sola ventana la webcam Razer Kiyo, los auriculares ASTRO A50, mouses y teclados, volantes, el sonido de Windows y los planes de energía.
+
+Para usarla
+1. Descomprime la carpeta donde quieras, por ejemplo en Documentos.
+2. Abre LuckyGamingHub.exe. No hace falta instalar nada.
+3. Si Windows muestra un aviso azul, es porque el programa no está firmado. Se abre desde "Más información" y "Ejecutar de todas formas".
+
+Qué necesita
+- Windows 10 u 11 de 64 bits.
+- Cámara: Razer Kiyo (el modelo original; no se probó con la Kiyo Pro ni la Kiyo X).
+- Auriculares: ASTRO A50 de 4.ª generación, con el interruptor de la base en PC. Cierra ASTRO Command Center antes de conectar.
+- Otros auriculares: reconoce Razer, Logitech, ASTRO y Redragon. En varios Logitech inalámbricos muestra también la batería. En el menú aparecen dentro de Auriculares solo los que están conectados.
+- Mouse Logitech: se probó solo con el G309 LIGHTSPEED con su receptor.
+- Mouse Razer: más de 100 modelos, con batería, DPI y frecuencia. Cierra Razer Synapse antes de usarlo.
+- Teclado: cambiar teclas, macros, mapa de calor y prueba de velocidad funcionan con cualquier marca. En muchos Razer también se manejan las luces.
+- Volantes, pedales y cambios por USB de cualquier marca: se ven en vivo el giro, los pedales, las marchas y los botones. La primera vez se toca cada pedal o marcha en pantalla y se lo acciona, para que la app aprenda cuál es.
+- Giro máximo y centrado: solo Logitech G25, G27, G29, Driving Force GT y G923 de PlayStation. Giro y fuerza: G920 y G923 de Xbox. En las demás marcas se cambian con el programa de cada una.
+- Lo de Razer, los auriculares Logitech y los volantes sigue la documentación de otros proyectos, pero no se pudo probar con los aparatos. Si algo no responde, avísale a quien te pasó el programa.
+- El sonido y la energía de Windows funcionan aunque no tengas esos aparatos.
+
+Teclas y macros
+- Ctrl + Alt + F12 pausa todas las teclas cambiadas, por si alguna molesta.
+- No funcionan dentro de programas abiertos como administrador. Algunos juegos en línea las ignoran o prohíben las macros: revisa sus reglas.
+- Algún antivirus puede desconfiar, porque para cambiar teclas el programa tiene que escuchar el teclado.
+- El mapa de calor viene apagado. Guarda solo cuántas veces se apretó cada tecla, en calor.json; nunca lo que escribes. No se envía a internet.
+
+Temas y actualizaciones
+- En Configuración se elige el tema: servales, Quiver y Mentita, gatos negros, fennecs o chitas.
+- Cada vez que se abre, busca en GitHub si hay una versión nueva. Pregunta antes de instalarla, y se puede desactivar ahí mismo.
+
+La configuración se guarda en config.json, al lado del programa.
+Para quitarla: desactiva el inicio con Windows dentro de la app, ciérrala y borra la carpeta.
+
+Proyecto personal, sin relación con Razer, ASTRO, Logitech, Royal Kludge ni Redragon. Las licencias de lo que usa están en LICENCIAS.txt.

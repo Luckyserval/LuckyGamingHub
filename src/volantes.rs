@@ -1,0 +1,740 @@
+//! Volantes, pedales y cambios de cualquier marca: se leen con el formato estándar de Windows
+//! (HID), que cada aparato describe por su cuenta.
+//!
+//! Solo a los Logitech conocidos se les escribe algo: giro, centrado y fuerza. Datos del núcleo
+//! de Linux (hid-lg4ff y hid-logitech-hidpp) y de linux-steering-wheels; el código es propio.
+
+use hidapi::{DeviceInfo, HidApi, HidDevice};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::Win32::Devices::HumanInterfaceDevice::*;
+use windows::Win32::Foundation::CloseHandle;
+use windows::Win32::Storage::FileSystem::*;
+use windows::core::HSTRING;
+
+const LOGITECH: u16 = 0x046D;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Tipo {
+    Volante,
+    Pedales,
+    Cambios,
+    /// Otro control de juego: se muestra aparte, por si es un volante que no se reconoció.
+    Otro,
+}
+
+/// Qué se le puede cambiar.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ajuste {
+    No,
+    /// Logitech anteriores: solo centrado.
+    Centrado,
+    /// G25, G27, G29, Driving Force GT y G923 de PlayStation: giro y centrado.
+    Giro,
+    /// G920 y G923 de Xbox: giro y fuerza, que además se pueden leer.
+    Hidpp,
+}
+
+const NOMBRES: &[(u16, u16, &str)] = &[
+    (LOGITECH, 0xC24F, "G29"),
+    (LOGITECH, 0xC262, "G920"),
+    (LOGITECH, 0xC266, "G923 (PlayStation)"),
+    (LOGITECH, 0xC267, "G923 (modo PlayStation)"),
+    (LOGITECH, 0xC26D, "G923 (modo Xbox)"),
+    (LOGITECH, 0xC26E, "G923 (Xbox)"),
+    (LOGITECH, 0xC268, "G PRO (PlayStation)"),
+    (LOGITECH, 0xC272, "G PRO (Xbox)"),
+    (LOGITECH, 0xC299, "G25"),
+    (LOGITECH, 0xC29B, "G27"),
+    (LOGITECH, 0xC29A, "Driving Force GT"),
+    (LOGITECH, 0xC298, "Driving Force Pro"),
+    (LOGITECH, 0xC294, "Driving Force (o volante en modo compatible)"),
+    (LOGITECH, 0xC295, "MOMO"),
+    (LOGITECH, 0xCA03, "MOMO Racing"),
+    (LOGITECH, 0xCA04, "Formula Vibration"),
+    (LOGITECH, 0xC29C, "Speed Force Wireless"),
+    (LOGITECH, 0xC291, "WingMan Formula Force"),
+    (LOGITECH, 0xC293, "WingMan Formula Force GP"),
+    (LOGITECH, 0xC20E, "WingMan Formula GP"),
+    (0x044F, 0xB677, "T150"),
+    (0x044F, 0xB696, "T248"),
+    (0x044F, 0xB66D, "T300RS (PS4)"),
+    (0x044F, 0xB66E, "T300RS"),
+    (0x044F, 0xB66F, "T300RS (avanzado)"),
+    (0x044F, 0xB65E, "T500RS"),
+    (0x044F, 0xB668, "T80"),
+    (0x044F, 0xB66A, "T80"),
+    (0x044F, 0xB67F, "TMX"),
+    (0x044F, 0xB664, "TX"),
+    (0x044F, 0xB669, "TX"),
+    (0x044F, 0xB692, "TS-XW"),
+    (0x044F, 0xB689, "TS-PC Racer"),
+    (0x044F, 0xB605, "Nascar Pro FF2"),
+    (0x044F, 0xB651, "FGT Rumble Force"),
+    (0x044F, 0xB653, "RGT FF Clutch"),
+    (0x044F, 0xB654, "FGT Force Feedback"),
+    (0x044F, 0xB65A, "F430 Force Feedback"),
+    (0x0EB7, 0x0E03, "CSL Elite"),
+    (0x0EB7, 0x0005, "CSL Elite (PS4)"),
+    (0x0EB7, 0x0020, "CSL DD / DD Pro / ClubSport DD"),
+    (0x0EB7, 0x0001, "ClubSport V2"),
+    (0x0EB7, 0x0004, "ClubSport V2.5"),
+    (0x0EB7, 0x0006, "Podium DD1"),
+    (0x0EB7, 0x0007, "Podium DD2"),
+    (0x0EB7, 0x0011, "CSR Elite"),
+    (0x346E, 0x0005, "R3"),
+    (0x346E, 0x0004, "R5"),
+    (0x346E, 0x0002, "R9"),
+    (0x346E, 0x0006, "R12"),
+    (0x346E, 0x0000, "R16 / R21"),
+    (0x2433, 0xF300, "Invicta"),
+    (0x2433, 0xF301, "Forte"),
+    (0x2433, 0xF303, "La Prima"),
+    (0x2433, 0xF306, "Tony Kanaan"),
+    (0x3416, 0x0301, "C5"),
+    (0x3416, 0x0302, "C12"),
+    (0x11FF, 0x3245, "V10"),
+    (0x11FF, 0x1212, "V12"),
+    (0x11FF, 0x1112, "V12 Lite"),
+    (0x11FF, 0x1211, "V12 Lite"),
+    (0x36E6, 0x400F, "VD6"),
+    (0x0483, 0x0522, "Simagic Alpha / M10"),
+    (0x3670, 0x0500, "EVO Sport"),
+    (0x3670, 0x0501, "EVO"),
+    (0x3670, 0x0502, "EVO Pro"),
+    (0x16D0, 0x0D5A, "Simucube 1"),
+    (0x16D0, 0x0D61, "Simucube 2 Sport"),
+    (0x16D0, 0x0D60, "Simucube 2 Pro"),
+    (0x16D0, 0x0D5F, "Simucube 2 Ultimate"),
+    (0x1FC9, 0x804C, "AccuForce Pro"),
+    (0x10F5, 0x7077, "VelocityOne Race"),
+    (0x0483, 0xA355, "VRS DirectForce Pro"),
+    (0x1209, 0xFFB0, "OpenFFBoard"),
+    (0x24C6, 0x5B00, "Thrustmaster Ferrari 458"),
+    (0x06F8, 0x0004, "Hercules Force Feedback Racing"),
+    (0x2F24, 0x010D, "FlashFire 900R"),
+];
+
+/// Marcas dedicadas a la conducción: lo que no se reconozca por nombre es un volante.
+const DE_VOLANTES: &[(u16, &str)] = &[(0x0EB7, "Fanatec"), (0x346E, "Moza"), (0x2433, "Asetek"), (0x3416, "Cammus"), (0x36E6, "PXN"), (0x3670, "Simagic")];
+const OTRAS_MARCAS: &[(u16, &str)] = &[(LOGITECH, "Logitech"), (0x044F, "Thrustmaster"), (0x11FF, "PXN"), (0x10F5, "Turtle Beach"), (0x0F0D, "HORI")];
+
+fn marca(vid: u16) -> Option<&'static str> {
+    DE_VOLANTES.iter().chain(OTRAS_MARCAS).find(|m| m.0 == vid).map(|m| m.1)
+}
+
+/// Tipo y nombre para mostrar.
+fn reconocer(vid: u16, pid: u16, producto: &str) -> (Tipo, String) {
+    let conocido = NOMBRES.iter().find(|n| n.0 == vid && n.1 == pid).map(|n| n.2);
+    let bajo = producto.to_lowercase();
+    let dice = |l: &[&str]| l.iter().any(|p| bajo.contains(p));
+    let tipo = if conocido.is_some() {
+        Tipo::Volante
+    } else if dice(&["pedal", "t-lcm", "t3pa", "heusinkveld", "sim brake"]) {
+        Tipo::Pedales
+    } else if dice(&["shifter", "handbrake", "hand brake", "th8", "tss", "gearbox", "sequential", "palanca"]) {
+        Tipo::Cambios
+    } else if dice(&["wheel", "racing", "volante", "driving force", "simucube", "steering", "wheelbase"]) || DE_VOLANTES.iter().any(|m| m.0 == vid) {
+        Tipo::Volante
+    } else {
+        Tipo::Otro
+    };
+    let n = conocido.unwrap_or(if producto.is_empty() { "Control de juego" } else { producto });
+    let n = match marca(vid) {
+        Some(m) if !n.to_lowercase().contains(&m.to_lowercase()) => format!("{m} {n}"),
+        _ => n.to_string(),
+    };
+    (tipo, n)
+}
+
+fn ajuste(vid: u16, pid: u16) -> Ajuste {
+    match (vid, pid) {
+        (LOGITECH, 0xC24F | 0xC266 | 0xC299 | 0xC29A | 0xC29B) => Ajuste::Giro,
+        (LOGITECH, 0xC262 | 0xC26E) => Ajuste::Hidpp,
+        (LOGITECH, 0xC293 | 0xC294 | 0xC295 | 0xC298 | 0xCA03) => Ajuste::Centrado,
+        _ => Ajuste::No,
+    }
+}
+
+/// Eje: página y uso HID.
+pub type Eje = u32;
+pub const EJE_X: Eje = 0x1_0030;
+
+pub fn nombre_eje(e: Eje) -> String {
+    match e {
+        0x1_0030 => "Eje X",
+        0x1_0031 => "Eje Y",
+        0x1_0032 => "Eje Z",
+        0x1_0033 => "Giro X",
+        0x1_0034 => "Giro Y",
+        0x1_0035 => "Giro Z",
+        0x1_0036 => "Deslizador",
+        0x1_0037 => "Dial",
+        0x1_0038 => "Rueda",
+        0x2_00BB => "Acelerador",
+        0x2_00C4 => "Acelerador",
+        0x2_00C5 => "Freno",
+        0x2_00C6 => "Embrague",
+        0x2_00C8 => "Volante",
+        _ => return format!("Eje {e:x}"),
+    }
+    .into()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub enum Pedal {
+    Acelerador,
+    Freno,
+    Embrague,
+    FrenoDeMano,
+}
+
+pub const PEDALES: [(Pedal, &str); 4] = [(Pedal::Acelerador, "Acelerador"), (Pedal::Freno, "Freno"), (Pedal::Embrague, "Embrague"), (Pedal::FrenoDeMano, "Freno de mano")];
+
+/// Un pedal aprendido: su eje y los valores suelto y a fondo.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Recorrido {
+    pub eje: Eje,
+    pub suelto: f32,
+    pub fondo: f32,
+}
+
+impl Recorrido {
+    pub fn valor(&self, v: f32) -> f32 {
+        let d = self.fondo - self.suelto;
+        if d.abs() < 0.01 { 0.0 } else { ((v - self.suelto) / d).clamp(0.0, 1.0) }
+    }
+}
+
+/// Lo que se aprendió y eligió para un aparato.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Aprendido {
+    pub pedales: BTreeMap<Pedal, Recorrido>,
+    /// Marcha (0 es reversa) y su botón.
+    pub marchas: BTreeMap<u8, u16>,
+    pub giro: Option<u16>,
+    pub centrado: Option<u8>,
+}
+
+impl Aprendido {
+    pub fn pedal(&self, p: Pedal, ejes: &[(Eje, f32)]) -> Option<f32> {
+        if let Some(r) = self.pedales.get(&p) {
+            return ejes.iter().find(|e| e.0 == r.eje).map(|e| r.valor(e.1));
+        }
+        // Algunos aparatos dicen por sí mismos qué pedal es cada eje.
+        let propios: &[Eje] = match p {
+            Pedal::Acelerador => &[0x2_00C4, 0x2_00BB],
+            Pedal::Freno => &[0x2_00C5],
+            Pedal::Embrague => &[0x2_00C6],
+            Pedal::FrenoDeMano => &[],
+        };
+        ejes.iter().find(|e| propios.contains(&e.0)).map(|e| e.1)
+    }
+}
+
+/// Aprende un pedal: hay que pisarlo a fondo y soltarlo.
+pub struct Aprendiz {
+    base: Vec<(Eje, f32)>,
+    mejor: Option<(Eje, f32)>,
+}
+
+impl Aprendiz {
+    pub fn nuevo(ejes: &[(Eje, f32)]) -> Self {
+        Self { base: ejes.to_vec(), mejor: None }
+    }
+
+    pub fn mirar(&mut self, ejes: &[(Eje, f32)]) -> Option<Recorrido> {
+        let base = |e: Eje| self.base.iter().find(|b| b.0 == e).map(|b| b.1);
+        for (e, v) in ejes {
+            // Hay ejes que valen cero hasta el primer movimiento: la base aparece tarde.
+            let Some(b) = base(*e) else {
+                self.base.push((*e, *v));
+                return None;
+            };
+            if (v - b).abs() > self.mejor.map_or(0.4, |(m, x)| (x - base(m).unwrap_or(0.0)).abs()) {
+                self.mejor = Some((*e, *v));
+            }
+        }
+        let (e, fondo) = self.mejor?;
+        let (suelto, v) = (base(e)?, ejes.iter().find(|x| x.0 == e)?.1);
+        ((v - suelto).abs() < 0.15).then_some(Recorrido { eje: e, suelto, fondo })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Aparato {
+    pub ruta: String,
+    /// Fabricante y modelo, para guardar lo aprendido.
+    pub clave: String,
+    pub nombre: String,
+    pub tipo: Tipo,
+    pub ajuste: Ajuste,
+    /// Grados y fuerza que informa el propio volante.
+    pub giro: Option<u16>,
+    pub fuerza: Option<u8>,
+    /// Valores de 0 a 1.
+    pub ejes: Vec<(Eje, f32)>,
+    pub apretados: Vec<u16>,
+    pub botones: u16,
+    /// No se pudo abrir para leerlo.
+    pub cerrado: bool,
+}
+
+#[derive(Default)]
+pub struct Vista {
+    pub lista: Vec<Aparato>,
+    pub buscado: bool,
+    pub error: Option<String>,
+}
+
+pub enum Orden {
+    /// La página está a la vista: solo entonces se lee.
+    Activa(bool),
+    Giro(String, u16),
+    Centrado(String, u8),
+    Fuerza(String, u8),
+}
+
+/// Descripción de los datos que manda un aparato.
+struct Formato {
+    datos: PHIDP_PREPARSED_DATA,
+    ejes: Vec<(Eje, i32, i32, u16, u16)>,
+    botones: u16,
+    /// Bytes de cada mensaje, con su número de informe.
+    largo: usize,
+}
+
+// SAFETY: es memoria propia de este objeto; no depende del hilo.
+unsafe impl Send for Formato {}
+
+impl Drop for Formato {
+    fn drop(&mut self) {
+        unsafe { HidD_FreePreparsedData(self.datos) };
+    }
+}
+
+fn normal(v: u32, min: i32, max: i32, bits: u16) -> f32 {
+    let bits = bits.clamp(1, 32) as u32;
+    let lleno = (u32::MAX >> (32 - bits)) as i64;
+    let (v, min, max) = if min < 0 && max > min {
+        // Con signo, en el ancho que tenga el campo.
+        (((v << (32 - bits)) as i32 >> (32 - bits)) as i64, min as i64, max as i64)
+    } else {
+        // Un máximo negativo es un «todo unos» mal declarado, muy común.
+        (v as i64 & lleno, min.max(0) as i64, if max <= min { lleno } else { max as i64 })
+    };
+    ((v - min) as f32 / (max - min).max(1) as f32).clamp(0.0, 1.0)
+}
+
+impl Formato {
+    fn leer(ruta: &str) -> Option<Self> {
+        unsafe {
+            // Acceso cero: alcanza para la descripción y no molesta a quien lo esté usando.
+            let h = CreateFileW(&HSTRING::from(ruta), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None).ok()?;
+            let mut datos = PHIDP_PREPARSED_DATA::default();
+            let bien = HidD_GetPreparsedData(h, &mut datos);
+            let _ = CloseHandle(h);
+            if !bien {
+                return None;
+            }
+            let mut f = Self { datos, ejes: Vec::new(), botones: 0, largo: 0 };
+            let mut c = HIDP_CAPS::default();
+            if HidP_GetCaps(datos, &mut c) != HIDP_STATUS_SUCCESS {
+                return None;
+            }
+            f.largo = c.InputReportByteLength as usize;
+            let mut n = c.NumberInputValueCaps;
+            let mut l = vec![HIDP_VALUE_CAPS::default(); n as usize];
+            if n > 0 && HidP_GetValueCaps(HidP_Input, l.as_mut_ptr(), &mut n, datos) == HIDP_STATUS_SUCCESS {
+                for v in &l[..n as usize] {
+                    let usos = if v.IsRange { v.Anonymous.Range.UsageMin..=v.Anonymous.Range.UsageMax } else { v.Anonymous.NotRange.Usage..=v.Anonymous.NotRange.Usage };
+                    for u in usos {
+                        let e = (v.UsagePage as u32) << 16 | u as u32;
+                        let sirve = matches!(e, 0x1_0030..=0x1_0038 | 0x2_00BB | 0x2_00C4..=0x2_00C6 | 0x2_00C8);
+                        if sirve && f.ejes.iter().all(|x| x.0 != e) {
+                            f.ejes.push((e, v.LogicalMin, v.LogicalMax, v.BitSize, v.LinkCollection));
+                        }
+                    }
+                }
+            }
+            f.botones = HidP_MaxUsageListLength(HidP_Input, Some(9), datos) as u16;
+            Some(f)
+        }
+    }
+
+    /// Actualiza solo lo que trae este mensaje: un aparato puede repartir sus datos en varios.
+    fn aplicar(&self, m: &mut [u8], a: &mut Aparato) {
+        for (e, min, max, bits, grupo) in &self.ejes {
+            let mut v = 0;
+            if unsafe { HidP_GetUsageValue(HidP_Input, (e >> 16) as u16, Some(*grupo), *e as u16, &mut v, self.datos, m) } != HIDP_STATUS_SUCCESS {
+                continue;
+            }
+            let v = normal(v, *min, *max, *bits);
+            match a.ejes.iter_mut().find(|x| x.0 == *e) {
+                Some(x) => x.1 = v,
+                None => a.ejes.push((*e, v)),
+            }
+        }
+        if self.botones > 0 {
+            let mut l = vec![0u16; self.botones as usize];
+            let mut n = l.len() as u32;
+            if unsafe { HidP_GetUsages(HidP_Input, 9, None, l.as_mut_ptr(), &mut n, self.datos, m) } == HIDP_STATUS_SUCCESS {
+                l.truncate(n as usize);
+                l.sort();
+                a.apretados = l;
+            }
+        }
+    }
+}
+
+struct Abierto {
+    d: HidDevice,
+    f: Formato,
+}
+
+// ---------- Ajustes de Logitech ----------
+
+/// Volantes clásicos: siete bytes, con el número de informe 0 delante.
+fn orden_giro(grados: u16) -> [u8; 8] {
+    let [a, b] = grados.clamp(40, 900).to_le_bytes();
+    [0, 0xF8, 0x81, a, b, 0, 0, 0]
+}
+
+fn ordenes_centrado(nivel: u8, momo: bool) -> Vec<[u8; 8]> {
+    if nivel == 0 {
+        return vec![[0, 0xF5, 0, 0, 0, 0, 0, 0]];
+    }
+    let m = nivel.min(100) as u32 * 0xFFFF / 100;
+    let (mut a, b) = if m <= 0xAAAA { (0x0C * m, 0x80 * m) } else { (0x0C * 0xAAAA + 6 * (m - 0xAAAA), 0x80 * 0xAAAA + 0xFF * (m - 0xAAAA)) };
+    if !momo {
+        a >>= 1;
+    }
+    let (a, b) = ((a / 0xAAAA) as u8, (b / 0xAAAA) as u8);
+    vec![[0, 0xFE, 0x0D, a, a, b, 0, 0], [0, 0x14, 0, 0, 0, 0, 0, 0]]
+}
+
+/// G920 y G923 de Xbox, por HID++.
+struct Hidpp {
+    d: HidDevice,
+    indice: u8,
+}
+
+impl Hidpp {
+    fn abrir(api: &HidApi, pid: u16) -> Option<Self> {
+        api.device_list().filter(|d| d.vendor_id() == LOGITECH && d.product_id() == pid && d.usage_page() >= 0xFF00).find_map(|i| {
+            let mut h = Self { d: i.open_device(api).ok()?, indice: 0 };
+            h.indice = h.pedir(0, 0x01, &[0x81, 0x23])?[0];
+            (h.indice != 0).then_some(h)
+        })
+    }
+
+    fn pedir(&self, indice: u8, funcion: u8, args: &[u8]) -> Option<[u8; 16]> {
+        let mut m = [0; 20];
+        m[..4].copy_from_slice(&[0x11, 0xFF, indice, funcion]);
+        m[4..4 + args.len()].copy_from_slice(args);
+        self.d.write(&m).ok()?;
+        let limite = Instant::now() + Duration::from_millis(600);
+        let mut b = [0; 64];
+        while Instant::now() < limite {
+            let n = self.d.read_timeout(&mut b, 100).ok()?;
+            if n >= 20 && b[1..4] == [0xFF, indice, funcion] {
+                return Some(b[4..20].try_into().unwrap());
+            }
+            if n >= 5 && b[2] == 0xFF && b[3] == indice {
+                return None;
+            }
+        }
+        None
+    }
+
+    fn estado(&self) -> (Option<u16>, Option<u8>) {
+        let dos = |f| self.pedir(self.indice, f, &[]).map(|r| u16::from_be_bytes([r[0], r[1]]));
+        (dos(0x51), dos(0x71).map(|g| (g as u32 * 100 / 0xFFFF) as u8))
+    }
+
+    fn giro(&self, g: u16) -> bool {
+        self.pedir(self.indice, 0x61, &g.clamp(180, 900).to_be_bytes()).is_some()
+    }
+
+    fn fuerza(&self, n: u8) -> bool {
+        // Los dos últimos bytes son el refuerzo: se deja como esté.
+        let Some(r) = self.pedir(self.indice, 0x71, &[]) else { return false };
+        let [a, b] = ((n.min(100) as u32 * 0xFFFF / 100) as u16).to_be_bytes();
+        self.pedir(self.indice, 0x81, &[a, b, r[2], r[3]]).is_some()
+    }
+}
+
+pub struct Control {
+    pub vista: Arc<Mutex<Vista>>,
+    tx: Sender<Orden>,
+}
+
+impl Control {
+    pub fn iniciar(avisar: impl Fn() + Send + 'static) -> Self {
+        let vista = Arc::new(Mutex::new(Vista::default()));
+        let (tx, rx) = channel();
+        let v = vista.clone();
+        std::thread::spawn(move || trabajar(rx, v, avisar));
+        Self { vista, tx }
+    }
+
+    pub fn simulado(con_aparatos: bool) -> Self {
+        let base = |nombre: &str, tipo| Aparato { ruta: nombre.into(), clave: nombre.into(), nombre: nombre.into(), tipo, ajuste: Ajuste::No, giro: None, fuerza: None, ejes: vec![], apretados: vec![], botones: 0, cerrado: false };
+        let lista = if con_aparatos {
+            vec![
+                Aparato { ajuste: Ajuste::Giro, ejes: vec![(EJE_X, 0.58), (0x1_0031, 0.35), (0x1_0032, 1.0), (0x1_0035, 0.9)], apretados: vec![5, 15], botones: 25, ..base("Logitech G29", Tipo::Volante) },
+                Aparato { ejes: vec![(0x2_00C4, 0.7), (0x2_00C5, 0.1), (0x2_00C6, 0.0)], ..base("Heusinkveld Sprint Pedals", Tipo::Pedales) },
+                Aparato { ejes: vec![(EJE_X, 0.5)], botones: 14, ..base("Wireless Controller", Tipo::Otro) },
+            ]
+        } else {
+            vec![]
+        };
+        Self { vista: Arc::new(Mutex::new(Vista { lista, buscado: true, error: None })), tx: channel().0 }
+    }
+
+    pub fn enviar(&self, o: Orden) {
+        let _ = self.tx.send(o);
+    }
+}
+
+fn es_control(d: &DeviceInfo) -> bool {
+    matches!((d.usage_page(), d.usage()), (1, 4 | 5 | 8) | (2, _))
+}
+
+fn buscar(api: &HidApi, viejos: &[Aparato]) -> Vec<Aparato> {
+    let mut r: Vec<Aparato> = api
+        .device_list()
+        .filter(|d| es_control(d))
+        .map(|d| {
+            let ruta = d.path().to_string_lossy().into_owned();
+            if let Some(a) = viejos.iter().find(|a| a.ruta == ruta) {
+                return a.clone();
+            }
+            let (tipo, nombre) = reconocer(d.vendor_id(), d.product_id(), d.product_string().unwrap_or_default().trim());
+            let ajuste = ajuste(d.vendor_id(), d.product_id());
+            let (giro, fuerza) = if ajuste == Ajuste::Hidpp { Hidpp::abrir(api, d.product_id()).map_or((None, None), |h| h.estado()) } else { (None, None) };
+            Aparato { clave: format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), ruta, nombre, tipo, ajuste, giro, fuerza, ejes: vec![], apretados: vec![], botones: 0, cerrado: false }
+        })
+        .collect();
+    r.sort_by(|a, b| (a.tipo, &a.nombre, &a.ruta).cmp(&(b.tipo, &b.nombre, &b.ruta)));
+    r.dedup_by(|a, b| a.ruta == b.ruta);
+    r
+}
+
+fn escribir(api: &HidApi, a: &mut Aparato, o: &Orden) -> Result<(), String> {
+    let pid = u16::from_str_radix(&a.clave[5..], 16).unwrap_or(0);
+    let mudo = || "El volante no aceptó el cambio. Si tienes G HUB abierto, ciérralo y prueba otra vez".to_string();
+    match (a.ajuste, o) {
+        (Ajuste::Hidpp, Orden::Giro(..) | Orden::Fuerza(..)) => {
+            let h = Hidpp::abrir(api, pid).ok_or_else(mudo)?;
+            let bien = match o {
+                Orden::Giro(_, g) => h.giro(*g),
+                Orden::Fuerza(_, f) => h.fuerza(*f),
+                _ => false,
+            };
+            (a.giro, a.fuerza) = h.estado();
+            bien.then_some(()).ok_or_else(mudo)
+        }
+        (Ajuste::Giro | Ajuste::Centrado, Orden::Centrado(..)) | (Ajuste::Giro, Orden::Giro(..)) => {
+            let l = match o {
+                Orden::Giro(_, g) => vec![orden_giro(*g)],
+                Orden::Centrado(_, n) => ordenes_centrado(*n, matches!(pid, 0xC295 | 0xCA03)),
+                _ => vec![],
+            };
+            let ruta = std::ffi::CString::new(a.ruta.as_str()).map_err(|_| mudo())?;
+            let d = api.open_path(&ruta).map_err(|_| mudo())?;
+            l.iter().try_for_each(|m| d.write(m).map(drop)).map_err(|_| mudo())
+        }
+        _ => Err("Este modelo no admite el cambio".into()),
+    }
+}
+
+fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
+    let Ok(mut api) = HidApi::new() else { return };
+    let mut activa = false;
+    let mut abiertos: BTreeMap<String, Abierto> = BTreeMap::new();
+    let mut proxima = Instant::now();
+    loop {
+        let espera = if activa { Duration::from_millis(12) } else { Duration::from_secs(3600) };
+        match rx.recv_timeout(espera) {
+            Ok(Orden::Activa(a)) => {
+                activa = a;
+                proxima = Instant::now();
+                if !activa {
+                    abiertos.clear();
+                }
+            }
+            Ok(o) => {
+                let (Orden::Giro(r, _) | Orden::Centrado(r, _) | Orden::Fuerza(r, _)) = &o else { continue };
+                let a = vista.lock().unwrap().lista.iter().find(|a| a.ruta == *r).cloned();
+                if let Some(mut a) = a {
+                    let e = escribir(&api, &mut a, &o).err();
+                    let mut v = vista.lock().unwrap();
+                    v.error = e;
+                    if let Some(x) = v.lista.iter_mut().find(|x| x.ruta == a.ruta) {
+                        (x.giro, x.fuerza) = (a.giro, a.fuerza);
+                    }
+                    drop(v);
+                    avisar();
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        if !activa {
+            continue;
+        }
+        if Instant::now() >= proxima {
+            proxima = Instant::now() + Duration::from_secs(5);
+            let _ = api.refresh_devices();
+            let viejos = vista.lock().unwrap().lista.clone();
+            let mut l = buscar(&api, &viejos);
+            abiertos.retain(|r, _| l.iter().any(|a| a.ruta == *r));
+            for a in &mut l {
+                if !abiertos.contains_key(&a.ruta) {
+                    let d = std::ffi::CString::new(a.ruta.as_str()).ok().and_then(|c| api.open_path(&c).ok()).filter(|d| d.set_blocking_mode(false).is_ok());
+                    let x = d.zip(Formato::leer(&a.ruta));
+                    a.cerrado = x.is_none();
+                    if let Some((d, f)) = x {
+                        a.botones = f.botones;
+                        abiertos.insert(a.ruta.clone(), Abierto { d, f });
+                    }
+                }
+            }
+            let mut v = vista.lock().unwrap();
+            let cambio = v.lista != l || !v.buscado;
+            v.lista = l;
+            v.buscado = true;
+            drop(v);
+            if cambio {
+                avisar();
+            }
+        }
+        let mut cambio = false;
+        for (r, x) in &abiertos {
+            let Some(mut a) = vista.lock().unwrap().lista.iter().find(|a| a.ruta == *r).cloned() else { continue };
+            let antes = a.clone();
+            let mut b = [0; 1024];
+            // Se vacía la cola: importan los últimos valores.
+            for _ in 0..64 {
+                match x.d.read(&mut b) {
+                    Ok(n) if n > 0 => {
+                        // hidapi quita el número de informe cuando es 0, y HidP lo necesita.
+                        let sin = n < x.f.largo;
+                        if sin {
+                            b.copy_within(0..n, 1);
+                            b[0] = 0;
+                        }
+                        x.f.aplicar(&mut b[..n + sin as usize], &mut a);
+                    }
+                    Ok(_) => break,
+                    Err(_) => {
+                        proxima = Instant::now();
+                        break;
+                    }
+                }
+            }
+            if a != antes {
+                cambio = true;
+                if let Some(v) = vista.lock().unwrap().lista.iter_mut().find(|v| v.ruta == *r) {
+                    *v = a;
+                }
+            }
+        }
+        if cambio {
+            avisar();
+        }
+    }
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn reconoce() {
+        let t = |v, p, n| reconocer(v, p, n);
+        assert_eq!(t(LOGITECH, 0xC24F, "G29 Driving Force Racing Wheel"), (Tipo::Volante, "Logitech G29".into()));
+        assert_eq!(t(0x044F, 0xB371, "T-LCM Pedals"), (Tipo::Pedales, "Thrustmaster T-LCM Pedals".into()));
+        assert_eq!(t(0x044F, 0xB660, "TH8A Shifter"), (Tipo::Cambios, "Thrustmaster TH8A Shifter".into()));
+        assert_eq!(t(0x346E, 0x1234, "MOZA Racing"), (Tipo::Volante, "MOZA Racing".into()));
+        assert_eq!(t(0x054C, 0x0CE6, "Wireless Controller").0, Tipo::Otro);
+        // Un joystick de vuelo de Thrustmaster no es un volante.
+        assert_eq!(t(0x044F, 0xB10A, "T.16000M").0, Tipo::Otro);
+    }
+
+    #[test]
+    fn valores() {
+        assert_eq!(normal(0, 0, 255, 8), 0.0);
+        assert_eq!(normal(255, 0, 255, 8), 1.0);
+        assert_eq!(normal(0xFFFF, 0, -1, 16), 1.0);
+        assert!((normal(0, -32768, 32767, 16) - 0.5).abs() < 0.001);
+        assert_eq!(normal(0x8000, -32768, 32767, 16), 0.0);
+    }
+
+    #[test]
+    fn mensajes_de_logitech() {
+        assert_eq!(orden_giro(900), [0, 0xF8, 0x81, 0x84, 3, 0, 0, 0]);
+        assert_eq!(orden_giro(5)[3], 40);
+        assert_eq!(ordenes_centrado(0, false), [[0, 0xF5, 0, 0, 0, 0, 0, 0]]);
+        let l = ordenes_centrado(100, false);
+        assert_eq!((l[0], l[1][1]), ([0, 0xFE, 0x0D, 7, 7, 0xFF, 0, 0], 0x14));
+    }
+
+    #[test]
+    fn aprende_un_pedal() {
+        // Suelto en 1, como en los Logitech; el volante se mueve un poco en el medio.
+        let mut a = Aprendiz::nuevo(&[(EJE_X, 0.5), (0x1_0031, 1.0)]);
+        assert_eq!(a.mirar(&[(EJE_X, 0.6), (0x1_0031, 0.4)]), None);
+        assert_eq!(a.mirar(&[(EJE_X, 0.6), (0x1_0031, 0.02)]), None);
+        let r = a.mirar(&[(EJE_X, 0.6), (0x1_0031, 0.99)]).unwrap();
+        assert_eq!((r.eje, r.fondo), (0x1_0031, 0.02));
+        assert!((r.valor(0.02) - 1.0).abs() < 0.001 && r.valor(1.0) == 0.0);
+    }
+
+    /// La lectura de formatos contra los mouses conectados: solo pide su descripción a Windows.
+    #[test]
+    #[ignore]
+    fn formatos_reales() {
+        let api = HidApi::new().unwrap();
+        let l: Vec<_> = api.device_list().filter(|d| d.usage_page() == 1 && d.usage() == 2).collect();
+        assert!(!l.is_empty());
+        for d in l {
+            let f = Formato::leer(&d.path().to_string_lossy()).expect("sin formato");
+            let id = informe(&f);
+            let mut a = Aparato { ruta: String::new(), clave: String::new(), nombre: String::new(), tipo: Tipo::Otro, ajuste: Ajuste::No, giro: None, fuerza: None, ejes: vec![], apretados: vec![], botones: 0, cerrado: false };
+            let mut m = vec![0; f.largo];
+            m[0] = id;
+            // Se arma un mensaje con los botones 1 y 3, y se lo vuelve a leer.
+            let (mut u, mut n) = ([1u16, 3], 2);
+            assert_eq!(unsafe { HidP_SetUsages(HidP_Input, 9, None, u.as_mut_ptr(), &mut n, f.datos, &mut m) }, HIDP_STATUS_SUCCESS);
+            f.aplicar(&mut m, &mut a);
+            println!("{:?} {:?} {:?} {}", d.product_string(), a.ejes, a.apretados, f.botones);
+            assert_eq!(a.apretados, [1, 3]);
+            assert!(a.ejes.iter().any(|e| e.0 == EJE_X && (e.1 - 0.5).abs() < 0.01));
+        }
+    }
+
+    fn informe(f: &Formato) -> u8 {
+        let mut c = HIDP_CAPS::default();
+        let _ = unsafe { HidP_GetCaps(f.datos, &mut c) };
+        let mut n = c.NumberInputButtonCaps;
+        let mut l = vec![HIDP_BUTTON_CAPS::default(); n as usize];
+        let _ = unsafe { HidP_GetButtonCaps(HidP_Input, l.as_mut_ptr(), &mut n, f.datos) };
+        l.iter().find(|b| b.UsagePage == 9).unwrap().ReportID
+    }
+
+    /// Lee los controles de juego conectados durante un segundo. No les escribe nada.
+    #[test]
+    #[ignore]
+    fn leer_controles_reales() {
+        let c = Control::iniciar(|| {});
+        c.enviar(Orden::Activa(true));
+        std::thread::sleep(Duration::from_millis(1500));
+        println!("{:#?}", c.vista.lock().unwrap().lista);
+    }
+}
