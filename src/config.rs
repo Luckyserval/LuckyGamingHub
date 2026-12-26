@@ -3,19 +3,39 @@
 use crate::camara::{Formato, Perfil};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+/// Lo que se guarda de cada modelo de cámara: los rangos de una no sirven en otra.
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct Config {
+pub struct Webcam {
     pub perfiles: BTreeMap<String, Perfil>,
-    /// Perfil de la Kiyo que se aplica al abrir la app y al iniciar Windows.
+    /// Perfil que se aplica al abrir la app y al iniciar Windows.
     pub predeterminado: Option<String>,
     pub formato: Option<Formato>,
     pub espejo: bool,
+}
+
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Por fabricante y modelo, como `1532:0e03`.
+    pub camaras: BTreeMap<String, Webcam>,
+    /// Cámara elegida, si hay varias.
+    pub camara: Option<String>,
+    // Los cuatro que siguen son de la versión 1.0.0, que solo manejaba la Kiyo. Se leen y se pasan a `camaras`.
+    #[serde(skip_serializing)]
+    perfiles: BTreeMap<String, Perfil>,
+    #[serde(skip_serializing)]
+    predeterminado: Option<String>,
+    #[serde(skip_serializing)]
+    formato: Option<Formato>,
+    #[serde(skip_serializing)]
+    espejo: bool,
     pub conectar_a50: bool,
     /// Ajustes del mouse que la app mantiene.
     pub raton: crate::raton::Elegido,
@@ -39,19 +59,59 @@ pub struct Config {
     pub orden_audio: Vec<String>,
 }
 
+/// Carpeta de datos de Windows, para cuando no se puede guardar junto al programa.
+fn respaldo() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(crate::tema::NOMBRE))
+}
+
+/// ¿Lo que se guarde ahí va a seguir estando? Abierto desde el zip, Windows usa una carpeta temporal.
+fn duradera(carpeta: &Path, temporal: &Path) -> bool {
+    let real = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.into());
+    if real(carpeta).starts_with(real(temporal)) {
+        return false;
+    }
+    let prueba = carpeta.join(format!("escritura-{}.tmp", std::process::id()));
+    let si = std::fs::write(&prueba, b"").is_ok();
+    let _ = std::fs::remove_file(prueba);
+    si
+}
+
+/// Dónde se guarda todo: junto al programa, o en la carpeta de datos si ahí se perdería.
+pub fn carpeta() -> &'static Path {
+    static C: OnceLock<PathBuf> = OnceLock::new();
+    C.get_or_init(|| {
+        let junto = std::env::current_exe().unwrap_or_default().parent().map(PathBuf::from).unwrap_or_default();
+        if duradera(&junto, &std::env::temp_dir()) {
+            return junto;
+        }
+        respaldo().filter(|r| std::fs::create_dir_all(r).is_ok()).unwrap_or(junto)
+    })
+}
+
 fn ruta() -> PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("config.json")
+    carpeta().join("config.json")
 }
 
 impl Config {
     pub fn leer() -> Self {
         let r = ruta();
-        let Ok(t) = std::fs::read(&r) else { return Self::default() };
-        serde_json::from_slice(&t).unwrap_or_else(|_| {
+        // Si antes se abrió desde el zip y ahora desde su carpeta, sigue con lo que ya se había elegido.
+        let previa = || std::fs::read(respaldo()?.join("config.json")).ok();
+        let Some(t) = std::fs::read(&r).ok().or_else(previa) else { return Self::default() };
+        Self::de(&t).unwrap_or_else(|| {
             // No se pisa un archivo dañado: puede tener perfiles rescatables.
             let _ = std::fs::rename(&r, r.with_extension("dañado.json"));
             Self::default()
         })
+    }
+
+    fn de(t: &[u8]) -> Option<Self> {
+        let mut c: Self = serde_json::from_slice(t).ok()?;
+        let vieja = Webcam { perfiles: std::mem::take(&mut c.perfiles), predeterminado: c.predeterminado.take(), formato: c.formato.take(), espejo: std::mem::take(&mut c.espejo) };
+        if vieja != Webcam::default() {
+            c.camaras.entry(crate::camara::KIYO.into()).or_insert(vieja);
+        }
+        Some(c)
     }
 
     pub fn guardar(&self) -> Result<(), String> {
@@ -69,8 +129,9 @@ impl Config {
         !self.raton.botones.is_empty() && !self.raton_solo_ventana
     }
 
-    pub fn perfil_inicial(&self) -> Option<Perfil> {
-        self.perfiles.get(self.predeterminado.as_ref()?).cloned()
+    /// El perfil «Al abrir» de cada modelo de cámara que tiene uno.
+    pub fn perfiles_iniciales(&self) -> BTreeMap<String, Perfil> {
+        self.camaras.iter().filter_map(|(m, c)| Some((m.clone(), c.perfiles.get(c.predeterminado.as_ref()?)?.clone()))).collect()
     }
 }
 
@@ -105,4 +166,33 @@ pub fn iniciar_con_windows(si: bool) -> Result<(), String> {
         }
     };
     r.ok().map_err(|e| e.message())
+}
+
+#[cfg(test)]
+mod pruebas {
+    use super::*;
+
+    #[test]
+    fn pasa_lo_de_la_version_anterior() {
+        let c = Config::de(r#"{"perfiles":{"Noche":{"brillo":[90,false]}},"predeterminado":"Noche","formato":{"ancho":1280,"alto":720,"fps":60},"espejo":true,"tema":"gatos"}"#.as_bytes()).unwrap();
+        let k = &c.camaras["1532:0e03"];
+        assert!(k.espejo && k.formato.is_some_and(|f| f.fps == 60));
+        assert_eq!(c.perfiles_iniciales()["1532:0e03"]["brillo"], (90, false));
+        // Se guarda en el lugar nuevo y se vuelve a leer igual, con su tema.
+        let t = serde_json::to_vec(&c).unwrap();
+        assert!(Config::de(&t).unwrap() == c && c.tema.as_deref() == Some("gatos"));
+        assert!(Config::de(b"{}").unwrap().camaras.is_empty() && Config::de(b"{").is_none());
+    }
+
+    #[test]
+    fn no_guarda_donde_se_perderia() {
+        let base = std::env::current_exe().unwrap().parent().unwrap().join(format!("prueba-carpeta-{}", std::process::id()));
+        let zip = base.join("Temp1_LuckyGamingHub.zip");
+        std::fs::create_dir_all(&zip).unwrap();
+        assert!(!duradera(&zip, &base));
+        assert!(duradera(&zip, &base.join("otra")));
+        assert!(!duradera(&base.join("no existe"), &base.join("otra")));
+        assert_eq!(std::fs::read_dir(&zip).unwrap().count(), 0);
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

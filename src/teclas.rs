@@ -81,7 +81,7 @@ pub struct Calor {
 }
 
 fn ruta() -> PathBuf {
-    std::env::current_exe().unwrap_or_default().with_file_name("calor.json")
+    crate::config::carpeta().join("calor.json")
 }
 
 impl Calor {

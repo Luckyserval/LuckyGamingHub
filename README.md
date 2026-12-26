@@ -13,7 +13,7 @@ Necesita Windows 10 u 11 de 64 bits.
 
 ## Qué hace
 
-- **Cámara:** imagen, color y perfiles de la Razer Kiyo.
+- **Cámara:** imagen, color, video y perfiles de webcams USB: Razer, Logitech, Redragon y otras marcas.
 - **Auriculares:** ecualizador, micrófono y mezcla de los ASTRO A50 de 4.ª generación. También reconoce Razer, Logitech y Redragon.
 - **Mouse:** Logitech y Razer, con batería, DPI y botones según el modelo.
 - **Teclado:** cambio de teclas, macros, prueba de velocidad y mapa de calor con cualquier marca.

@@ -19,7 +19,7 @@ mod ui_volantes;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum Pagina {
-    Kiyo,
+    Camara,
     Ecualizador,
     Microfono,
     Mezcla,
@@ -70,6 +70,8 @@ pub struct App {
     arte: Arte,
     textura: Option<TextureHandle>,
     quiere_ver: bool,
+    /// Modelo de la cámara que se está manejando.
+    modelo: String,
     nombre_perfil: String,
     /// Nombre de preset a medio escribir: (número, texto).
     nombre_eq: Option<(u8, String)>,
@@ -96,7 +98,7 @@ impl App {
         }
         // Va antes que el mouse: sus botones también pueden usar macros.
         let motor = if simulado { teclas::Control::simulado(&cfg.teclado) } else { teclas::Control::iniciar(&cfg.teclado, avisar()) };
-        let cam = camara::Control::iniciar(cfg.perfil_inicial(), avisar());
+        let cam = if cual.as_deref() == Some("camaras") { camara::Control::simulado() } else { camara::Control::iniciar(cfg.perfiles_iniciales(), cfg.camara.clone(), avisar()) };
         let a50 = if simulado { a50::Control::simulado(avisar()) } else { a50::Control::iniciar(avisar()) };
         if cfg.conectar_a50 && !simulado {
             a50.conectar();
@@ -130,7 +132,7 @@ impl App {
                 Some("configuracion") => Pagina::Configuracion,
                 Some("mezcla") => Pagina::Mezcla,
                 Some("base" | "conectar") => Pagina::Base,
-                _ => Pagina::Kiyo,
+                _ => Pagina::Camara,
             },
             cam,
             a50,
@@ -156,6 +158,7 @@ impl App {
             arte: Arte::cargar(&cc.egui_ctx),
             textura: None,
             quiere_ver: false,
+            modelo: String::new(),
             nombre_perfil: String::new(),
             nombre_eq: None,
             aviso: None,
@@ -172,18 +175,31 @@ impl App {
     }
 
     fn formato(&self, f: &[camara::Formato]) -> Option<camara::Formato> {
-        self.cfg.formato.filter(|x| f.contains(x)).or_else(|| f.first().copied())
+        self.cfg.camaras.get(&self.modelo).and_then(|c| c.formato).filter(|x| f.contains(x)).or_else(|| camara::formato_inicial(f))
     }
 
-    // ---------- Kiyo ----------
+    /// Lo guardado para la cámara actual.
+    fn webcam(&mut self) -> &mut config::Webcam {
+        self.cfg.camaras.entry(self.modelo.clone()).or_default()
+    }
 
-    fn kiyo(&mut self, ui: &mut Ui) {
+    // ---------- Cámara ----------
+
+    fn pagina_camara(&mut self, ui: &mut Ui) {
         let (conectada, mut props, formatos, viendo, error, fps) = {
             let v = self.cam.vista.lock().unwrap();
             (v.conectada, v.props.clone(), v.formatos.clone(), v.viendo, v.error.clone(), v.fps)
         };
+        let (camaras, dato) = {
+            let v = self.cam.vista.lock().unwrap();
+            (v.camaras.clone(), v.actual.clone())
+        };
+        if let Some(d) = &dato {
+            self.modelo.clone_from(&d.modelo);
+        }
         let mut ordenes = Vec::new();
         let actual = self.formato(&formatos);
+        let mut espejo = self.cfg.camaras.get(&self.modelo).is_some_and(|c| c.espejo);
 
         Panel::right("controles").exact_size(370.0).resizable(false).show_separator_line(false)
             .frame(Frame::new().inner_margin(Margin { left: 18, ..Default::default() }))
@@ -191,7 +207,11 @@ impl App {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     if props.is_empty() {
                         ui.add_space(8.0);
-                        suave(ui, if conectada { "Leyendo los controles…" } else { "Conecta la Razer Kiyo para ver sus controles." });
+                        suave(ui, match (conectada, viendo) {
+                            (true, false) => "Leyendo los controles…",
+                            (true, true) => "Esta cámara no informa controles.",
+                            _ => "Conecta una cámara USB para ver sus controles: Razer, Logitech, Redragon o de otra marca.",
+                        });
                         return;
                     }
                     self.perfiles(ui, &props, &mut ordenes);
@@ -210,12 +230,32 @@ impl App {
                         ordenes.push(OC::Defecto);
                     }
                     ui.add_space(6.0);
-                    suave(ui, "El brillo del aro de luz solo se regula girando el anillo de la cámara.");
+                    if self.modelo == camara::KIYO {
+                        suave(ui, "El brillo del aro de luz solo se regula girando el anillo de la cámara.");
+                    }
                     ui.add_space(12.0);
                 });
             });
 
         CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+            if let (Some(d), true) = (&dato, camaras.len() > 1) {
+                let mut elegida = d.enlace.clone();
+                ComboBox::from_id_salt("camara").width(330.0).truncate().selected_text(&d.nombre).show_ui(ui, |ui| {
+                    for c in &camaras {
+                        ui.selectable_value(&mut elegida, c.enlace.clone(), &c.nombre);
+                    }
+                });
+                if elegida != d.enlace {
+                    self.quiere_ver = false;
+                    self.cfg.camara = Some(elegida.clone());
+                    self.guardar_cfg();
+                    ordenes.push(OC::Elegir(elegida));
+                }
+                ui.add_space(6.0);
+            } else if let Some(d) = &dato {
+                ui.label(RichText::new(&d.nombre).strong());
+                ui.add_space(4.0);
+            }
             ui.horizontal(|ui| {
                 let texto = if self.quiere_ver { "Detener vista previa" } else { "Ver cámara" };
                 if ui.add_enabled(conectada, principal(texto)).clicked() {
@@ -227,7 +267,7 @@ impl App {
                     ComboBox::from_id_salt("formato").width(190.0).selected_text(rotulo(&f)).show_ui(ui, |ui| {
                         for x in &formatos {
                             if ui.selectable_value(&mut f, *x, rotulo(x)).changed() {
-                                self.cfg.formato = Some(*x);
+                                self.webcam().formato = Some(*x);
                                 self.guardar_cfg();
                                 if self.quiere_ver {
                                     ordenes.push(OC::Ver(*x));
@@ -236,7 +276,8 @@ impl App {
                         }
                     });
                 }
-                if ui.checkbox(&mut self.cfg.espejo, "Espejo").changed() {
+                if ui.checkbox(&mut espejo, "Espejo").changed() {
+                    self.webcam().espejo = espejo;
                     self.guardar_cfg();
                 }
                 if viendo && fps > 0.0 {
@@ -251,13 +292,13 @@ impl App {
                 (Some(t), true) => {
                     let s = t.resolution_vec2();
                     let r = Rect::from_center_size(caja.center(), s * (caja.width() / s.x).min(caja.height() / s.y));
-                    let (a, b) = if self.cfg.espejo { (1.0, 0.0) } else { (0.0, 1.0) };
+                    let (a, b) = if espejo { (1.0, 0.0) } else { (0.0, 1.0) };
                     ui.painter().image(t.id(), r, Rect { min: pos2(a, 0.0), max: pos2(b, 1.0) }, Color32::WHITE);
                 }
                 _ => {
                     let t = match (&error, conectada, self.quiere_ver) {
                         (Some(e), ..) => e.as_str(),
-                        (_, false, _) => "No se encuentra la Razer Kiyo",
+                        (_, false, _) => "No se encuentra ninguna cámara USB",
                         (_, _, true) => "Abriendo la cámara…",
                         _ => "La cámara está apagada. Los controles también funcionan mientras la usa otro programa.",
                     };
@@ -290,9 +331,10 @@ impl App {
 
     fn perfiles(&mut self, ui: &mut Ui, props: &[camara::Prop], ordenes: &mut Vec<OC>) {
         tarjeta(ui, "Perfiles", |ui| {
+            let mut w = self.cfg.camaras.get(&self.modelo).cloned().unwrap_or_default();
             let mut borrar = None;
             let mut cambio = false;
-            for (n, p) in &self.cfg.perfiles {
+            for (n, p) in &w.perfiles {
                 ui.horizontal(|ui| {
                     if ui.button("Aplicar").clicked() {
                         ordenes.push(OC::Aplicar(p.clone()));
@@ -302,32 +344,32 @@ impl App {
                         if ui.small_button("Borrar").clicked() {
                             borrar = Some(n.clone());
                         }
-                        let mut es = self.cfg.predeterminado.as_ref() == Some(n);
+                        let mut es = w.predeterminado.as_ref() == Some(n);
                         if ui.checkbox(&mut es, "Al abrir").on_hover_text("Aplicar este perfil cada vez que se abra la app").changed() {
-                            self.cfg.predeterminado = es.then(|| n.clone());
+                            w.predeterminado = es.then(|| n.clone());
                             cambio = true;
                         }
                     });
                 });
             }
             if let Some(n) = borrar {
-                self.cfg.perfiles.remove(&n);
-                if self.cfg.predeterminado.as_ref() == Some(&n) {
-                    self.cfg.predeterminado = None;
+                w.perfiles.remove(&n);
+                if w.predeterminado.as_ref() == Some(&n) {
+                    w.predeterminado = None;
                 }
                 cambio = true;
             }
             ui.horizontal(|ui| {
                 ui.add(TextEdit::singleline(&mut self.nombre_perfil).hint_text("Nombre, por ejemplo: Noche").desired_width(190.0));
                 let n = self.nombre_perfil.trim().to_string();
-                let texto = if self.cfg.perfiles.contains_key(&n) { "Reemplazar" } else { "Guardar actual" };
+                let texto = if w.perfiles.contains_key(&n) { "Reemplazar" } else { "Guardar actual" };
                 if ui.add_enabled(!n.is_empty(), Button::new(texto)).clicked() {
-                    self.cfg.perfiles.insert(n, camara::perfil_de(props));
+                    w.perfiles.insert(n, camara::perfil_de(props));
                     self.nombre_perfil.clear();
                     cambio = true;
                 }
             });
-            let hay = self.cfg.predeterminado.is_some();
+            let hay = w.predeterminado.is_some() || !self.cfg.perfiles_iniciales().is_empty();
             let r = ui.add_enabled(hay || self.inicio, Checkbox::new(&mut self.inicio, "Aplicarlo también al iniciar Windows"));
             if r.on_disabled_hover_text("Primero marca un perfil con «Al abrir»").changed()
                 && let Err(e) = config::iniciar_con_windows(self.inicio)
@@ -336,6 +378,7 @@ impl App {
                 self.aviso = Some(format!("No se pudo cambiar el inicio con Windows: {e}"));
             }
             if cambio {
+                *self.webcam() = w;
                 self.guardar_cfg();
             }
         });
@@ -586,7 +629,7 @@ impl App {
                         volver = true;
                     }
                     let r = ui.add_enabled(hay || self.inicio, Checkbox::new(&mut self.inicio, "Aplicar al iniciar Windows"));
-                    if r.on_hover_text("Es el mismo inicio que usa la Kiyo").changed()
+                    if r.on_hover_text("Es el mismo inicio que usa la cámara").changed()
                         && let Err(x) = config::iniciar_con_windows(self.inicio)
                     {
                         self.inicio = !self.inicio;
@@ -1004,8 +1047,8 @@ impl eframe::App for App {
             ui.add_space(10.0);
             // Renglones juntos: así queda lugar para el dibujo del pie.
             ui.spacing_mut().item_spacing.y = 2.0;
-            if renglon(ui, self.pagina == Pagina::Kiyo, "Cámara").clicked() {
-                self.pagina = Pagina::Kiyo;
+            if renglon(ui, self.pagina == Pagina::Camara, "Cámara").clicked() {
+                self.pagina = Pagina::Camara;
             }
             ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
                 // Los conectados se despliegan acá, cada uno con sus propias opciones.
@@ -1119,8 +1162,8 @@ impl eframe::App for App {
             if self.menu_energia {
                 self.ventana_energia(ui.ctx().clone());
             }
-            if self.pagina == Pagina::Kiyo {
-                self.kiyo(ui);
+            if self.pagina == Pagina::Camara {
+                self.pagina_camara(ui);
             } else {
                 if self.quiere_ver {
                     // Fuera de la página de la cámara no tiene sentido gastar CPU en video.
@@ -1568,7 +1611,7 @@ fn control(ui: &mut Ui, p: &mut camara::Prop) -> bool {
             let mut s = Slider::new(&mut p.valor, p.min..=p.max).step_by(p.paso as f64);
             match k.clave {
                 "blancos" => s = s.suffix(" K"),
-                "zoom" => s = s.suffix(" %"),
+                "zoom" if p.min == 100 => s = s.suffix(" %"),
                 // La exposición UVC es log2 de segundos.
                 "exposicion" => {
                     s = s.custom_formatter(|v, _| if v < 0.0 { format!("1/{:.0} s", 2f64.powf(-v)) } else { format!("{:.0} s", 2f64.powf(v)) });

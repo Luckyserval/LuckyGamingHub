@@ -1,6 +1,6 @@
 ﻿LuckyGamingHub
 
-Controla desde una sola ventana la webcam Razer Kiyo, los auriculares ASTRO A50, mouses y teclados, volantes, el sonido de Windows y los planes de energía.
+Controla desde una sola ventana la webcam, los auriculares ASTRO A50, mouses y teclados, volantes, el sonido de Windows y los planes de energía.
 
 Para usarla
 1. Descomprime la carpeta donde quieras, por ejemplo en Documentos.
@@ -9,7 +9,7 @@ Para usarla
 
 Qué necesita
 - Windows 10 u 11 de 64 bits.
-- Cámara: Razer Kiyo (el modelo original; no se probó con la Kiyo Pro ni la Kiyo X).
+- Cámara: webcams USB de Razer, Logitech, Redragon y otras marcas. Cada una muestra los controles que ella misma informa. Se probó solo con la Razer Kiyo original. No incluye lo exclusivo de cada marca, como HDR, ángulo de visión o seguimiento.
 - Auriculares: ASTRO A50 de 4.ª generación, con el interruptor de la base en PC. Cierra ASTRO Command Center antes de conectar.
 - Otros auriculares: reconoce Razer, Logitech, ASTRO y Redragon. En varios Logitech inalámbricos muestra también la batería. En el menú aparecen dentro de Auriculares solo los que están conectados.
 - Mouse Logitech: se probó solo con el G309 LIGHTSPEED con su receptor.
@@ -30,7 +30,7 @@ Temas y actualizaciones
 - En Configuración se elige el tema: servales, Quiver y Mentita, gatos negros, fennecs o chitas.
 - Cada vez que se abre, busca en GitHub si hay una versión nueva. Pregunta antes de instalarla, y se puede desactivar ahí mismo.
 
-La configuración se guarda en config.json, al lado del programa.
+La configuración se guarda en config.json, al lado del programa. Si se abre sin descomprimir el zip, o desde una carpeta donde no se puede escribir, se guarda en %APPDATA%\LuckyGamingHub.
 Para quitarla: desactiva el inicio con Windows dentro de la app, ciérrala y borra la carpeta.
 
 Proyecto personal, sin relación con Razer, ASTRO, Logitech, Royal Kludge ni Redragon. Las licencias de lo que usa están en LICENCIAS.txt.

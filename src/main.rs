@@ -26,9 +26,9 @@ fn main() {
     match arg.as_str() {
         "--aplicar" => {
             let c = config::Config::leer();
-            if let Some(p) = c.perfil_inicial() {
-                let _ = camara::aplicar_y_salir(&p);
-            }
+            // Aparte: esperar a una cámara que no está no debe demorar el mouse ni las teclas.
+            let camaras = c.perfiles_iniciales();
+            let camaras = std::thread::spawn(move || camara::aplicar_y_salir(camaras));
             if c.en_fondo() {
                 if !c.raton_en_fondo() && c.raton != raton::Elegido::default() {
                     let _ = raton::aplicar_una_vez(&c.raton);
@@ -37,10 +37,11 @@ fn main() {
             } else if c.raton != raton::Elegido::default() {
                 let _ = raton::aplicar_una_vez(&c.raton);
             }
+            let _ = camaras.join();
             return;
         }
         "--fondo" => return fondo::quedarse(&config::Config::leer()),
-        "--diagnostico-kiyo" => {
+        "--diagnostico-camara" => {
             if let Err(e) = camara::diagnostico() {
                 println!("  error: {e}");
             }

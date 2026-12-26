@@ -1,8 +1,8 @@
 # LuckyGamingHub
 
-App de Windows en Rust para la webcam **Razer Kiyo** (`1532:0E03`) y los auriculares **ASTRO A50 de 4.ª generación** (base `9886:002C`, interruptor en PC).
+App de Windows en Rust para webcams USB (probada con la **Razer Kiyo**, `1532:0E03`) y los auriculares **ASTRO A50 de 4.ª generación** (base `9886:002C`, interruptor en PC).
 
-- `src/camara.rs`: controles y video de la Kiyo (Media Foundation).
+- `src/camara.rs`: controles y video de cualquier webcam UVC (Media Foundation). Los perfiles se guardan por modelo.
 - `src/a50.rs`: protocolo HID de la base. Lee la advertencia del principio antes de cambiarlo.
 - `src/audio.rs`: salidas y micrófonos de Windows (Core Audio).
 - `src/politica.rs`: «Escuchar», formato, mejoras y modo exclusivo, con la interfaz interna `IPolicyConfig` del panel de sonido (sin documentar: puede cambiar con Windows).
@@ -12,7 +12,7 @@ App de Windows en Rust para la webcam **Razer Kiyo** (`1532:0E03`) y los auricul
 - `src/auriculares.rs`: reconoce auriculares Razer, Logitech, ASTRO y Redragon; batería y voz propia en los Logitech, con datos de [HeadsetControl](https://github.com/Sapd/HeadsetControl) y código propio. Sin probar con aparatos reales.
 - `src/volantes.rs`: volantes, pedales y cambios de cualquier marca, leídos con el formato HID que describe cada uno; aprende qué eje es cada pedal. Solo a los Logitech conocidos se les escribe (giro, centrado, fuerza), con datos del núcleo de Linux y código propio. `src/ui_volantes.rs`: su página. Sin probar con aparatos reales.
 - `src/energia.rs`: planes de energía de Windows.
-- `src/eq.rs`: curvas y archivos `.astroeq`. `src/ui.rs`: interfaz (egui). `src/config.rs`: preferencias.
+- `src/eq.rs`: curvas y archivos `.astroeq`. `src/ui.rs`: interfaz (egui). `src/config.rs`: preferencias, junto al programa o en `%APPDATA%\LuckyGamingHub` si ahí se perderían.
 
 Compilar: `compilar.ps1`. Pruebas: `cargo test`; con la cámara: `cargo test -- --ignored --test-threads=1`.
 
@@ -20,7 +20,7 @@ Temas: `src/tema.rs`; se eligen en Configuración. La entrada animada está en `
 
 Actualizaciones: `src/actualizar.rs` consulta la última versión de `Luckyserval/LuckyGamingHub` en GitHub. Para publicar: subir el número en `Cargo.toml`, correr `compilar.ps1` y crear la versión `vX.Y.Z` con `LuckyGamingHub.exe` y `LuckyGamingHub.zip`. Después, `cargo test publicada -- --ignored` baja lo publicado y lo comprueba.
 
-Opciones: `--simular-a50 [eq|mic|audio|opciones|raton|razer|teclado|macros|calor|velocidad|auriculares|sonido|estado|volantes|configuracion|mezcla|base|conectar|energia]` (interfaz sin tocar ningún aparato; el tercer argumento es la clave del tema), `--aplicar` (aplica el perfil de la Kiyo y sale), `--diagnostico-kiyo`.
+Opciones: `--simular-a50 [camaras|eq|mic|audio|opciones|raton|razer|teclado|macros|calor|velocidad|auriculares|sonido|estado|volantes|configuracion|mezcla|base|conectar|energia]` (interfaz sin tocar ningún aparato; el tercer argumento es la clave del tema), `--aplicar` (aplica el perfil de cada cámara y sale), `--diagnostico-camara`.
 
 El protocolo parte de [eh-fifty](https://github.com/tdryer/eh-fifty) y [astro-a50-control](https://github.com/demoriaan/astro-a50-control), ambos MIT. Proyecto independiente, sin relación con Razer, ASTRO, Logitech, Royal Kludge ni Redragon.
 

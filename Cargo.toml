@@ -1,6 +1,6 @@
 [package]
 name = "lucky-gaming-hub"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Cámara, auriculares, mouse, teclado y volante en una sola ventana"
 
@@ -14,7 +14,7 @@ rfd = "0.17"
 [dependencies.windows]
 version = "0.62"
 features = [
-  "Win32_Devices_HumanInterfaceDevice", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Devices_FunctionDiscovery", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Variant",
+  "Win32_Devices_HumanInterfaceDevice", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Storage_FileSystem", "Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography", "Win32_Devices_FunctionDiscovery", "Win32_Media_Audio", "Win32_Media_Audio_Endpoints", "Win32_System_Variant",
   "Win32_Media_MediaFoundation", "Win32_Media_DirectShow",
   "Win32_Media_KernelStreaming", "Win32_System_Com", "Win32_System_Com_StructuredStorage",
   "Win32_System_Console", "Win32_System_LibraryLoader", "Win32_Security", "Win32_System_Power", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell_PropertiesSystem",

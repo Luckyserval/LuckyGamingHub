@@ -220,7 +220,7 @@ impl Arte {
         // Quiver acompaña a la cámara y Mentita a los auriculares. Los demás se sientan en el borde.
         let (t, margen, piso) = match (&self.mentita, pagina) {
             (None, _) => (&self.menu, 0.0, 14.0),
-            (_, Pagina::Kiyo | Pagina::Raton | Pagina::Volantes) => (&self.menu, 0.0, 0.0),
+            (_, Pagina::Camara | Pagina::Raton | Pagina::Volantes) => (&self.menu, 0.0, 0.0),
             (_, Pagina::Audio | Pagina::Configuracion) => (&self.pareja, 0.0, 0.0),
             // El dibujo de Mentita está cortado abajo: se apoya en el borde de la ventana.
             (Some(m), _) => (m, 14.0, 14.0),
