@@ -6,6 +6,7 @@
 //! interna de perfiles; por eso la app vuelve a aplicar lo elegido al reconectarse.
 
 use crate::acciones::{self, Accion};
+use crate::aparatos::Aparatos;
 use hidapi::{HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -208,16 +209,19 @@ impl Mouse {
     }
 
     fn abrir() -> R<Self> {
-        let api = HidApi::new().map_err(|e| Falla::Otra(e.to_string()))?;
+        Self::abrir_en(&HidApi::new().map_err(|e| Falla::Otra(e.to_string()))?)
+    }
+
+    fn abrir_en(api: &HidApi) -> R<Self> {
         let mut peor = Falla::NoHay;
         for l in api.device_list().filter(|d| d.vendor_id() == LOGITECH && d.usage_page() == 0xFF00 && d.usage() == 2) {
             // 1: mouse por receptor. 0xFF: conectado directo.
             for indice in [1, 0xFF] {
-                let Ok(largo) = l.open_device(&api) else { continue };
+                let Ok(largo) = l.open_device(api) else { continue };
                 let corto = api
                     .device_list()
                     .find(|d| (d.product_id(), d.interface_number(), d.serial_number()) == (l.product_id(), l.interface_number(), l.serial_number()) && d.usage_page() == 0xFF00 && d.usage() == 1)
-                    .and_then(|d| d.open_device(&api).ok());
+                    .and_then(|d| d.open_device(api).ok());
                 let m = Mouse { corto, largo, indice, nombre: String::new(), bateria: 0, dpi: 0, frecuencia: 0, perfiles: 0, conexion: 0, botones: 0, mapa: vec![], pulsos: vec![], dpis: vec![], hzs: vec![], aviso: None };
                 match m.preparar() {
                     Ok(Some(m)) => return Ok(m),
@@ -506,6 +510,7 @@ pub fn aplicar_una_vez(e: &Elegido) -> Result<(), String> {
 
 fn trabajar(mut elegido: Elegido, rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
     let mut mouse: Option<Mouse> = None;
+    let mut aparatos: Option<Aparatos> = None;
     let mut proxima = Instant::now();
     // Aplicar lo elegido al encontrar el mouse y cada vez que vuelve.
     let mut reaplicar = true;
@@ -598,7 +603,12 @@ fn trabajar(mut elegido: Elegido, rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>,
         }
         let r = (|| {
             if mouse.is_none() {
-                mouse = Some(Mouse::abrir()?);
+                let otra = |e: hidapi::HidError| Falla::Otra(e.to_string());
+                match &mut aparatos {
+                    Some(a) => drop(a.renovar().map_err(otra)?),
+                    None => aparatos = Some(Aparatos::nuevo().map_err(otra)?),
+                }
+                mouse = Some(Mouse::abrir_en(&aparatos.as_ref().unwrap().api)?);
             }
             let m = mouse.as_mut().unwrap();
             if std::mem::take(&mut reaplicar)

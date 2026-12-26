@@ -7,7 +7,8 @@
 //! Por eso `abrir` valida la identidad antes de nada y no se reintenta tras un silencio.
 //! Todos los ajustes tienen una copia activa y otra guardada; `guardar` copia una en la otra.
 
-use hidapi::{HidApi, HidDevice};
+use crate::aparatos::Aparatos;
+use hidapi::HidDevice;
 use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -134,8 +135,9 @@ pub struct Base {
 }
 
 impl Base {
-    pub fn abrir(api: &mut HidApi) -> R<Self> {
-        api.refresh_devices().map_err(|e| Error::Otro(e.to_string()))?;
+    pub fn abrir(aparatos: &mut Aparatos) -> R<Self> {
+        aparatos.renovar().map_err(|e| Error::Otro(e.to_string()))?;
+        let api = &aparatos.api;
         let info = api
             .device_list()
             .find(|d| d.vendor_id() == VID && d.product_id() == PID && d.usage_page() == USAGE_PAGE)
@@ -492,7 +494,7 @@ impl Control {
 const SONDEO: Duration = Duration::from_secs(3);
 
 fn hilo(vista: Arc<Mutex<Vista>>, rx: Receiver<Orden>, avisar: impl Fn()) {
-    let mut api = match HidApi::new() {
+    let mut aparatos = match Aparatos::nuevo() {
         Ok(a) => a,
         Err(e) => {
             vista.lock().unwrap().error = Some(Error::Otro(e.to_string()));
@@ -521,7 +523,7 @@ fn hilo(vista: Arc<Mutex<Vista>>, rx: Receiver<Orden>, avisar: impl Fn()) {
         let habia_guardar = cola.contains(&Orden::Guardar);
         let r = (|| -> R<()> {
             if base.is_none() {
-                base = Some(Base::abrir(&mut api)?);
+                base = Some(Base::abrir(&mut aparatos)?);
                 releer = true;
             }
             let b = base.as_mut().expect("recién abierta");

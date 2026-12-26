@@ -54,10 +54,7 @@ fn volante(ui: &mut Ui, v: f32, giro: u16) {
 
 impl App {
     pub(super) fn volantes(&mut self, ui: &mut Ui) {
-        let (l, buscado, error) = {
-            let v = self.volantes.vista.lock().unwrap();
-            (v.lista.clone(), v.buscado, v.error.clone())
-        };
+        let (l, buscado, error) = self.volantes.vista.lock().unwrap().mirar();
         self.aprender(&l);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Volantes, pedales y cambios").size(20.0).strong());

@@ -4,11 +4,14 @@
 //! Solo a los Logitech conocidos se les escribe algo: giro, centrado y fuerza. Datos del núcleo
 //! de Linux (hid-lg4ff y hid-logitech-hidpp) y de linux-steering-wheels; el código es propio.
 
+use crate::aparatos::Aparatos;
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::HumanInterfaceDevice::*;
 use windows::Win32::Foundation::CloseHandle;
@@ -289,6 +292,44 @@ pub struct Vista {
     pub lista: Vec<Aparato>,
     pub buscado: bool,
     pub error: Option<String>,
+    /// Último aviso que la ventana todavía no dibujó.
+    avisado: Option<Instant>,
+}
+
+impl Vista {
+    /// Copia para dibujar.
+    pub fn mirar(&mut self) -> (Vec<Aparato>, bool, Option<String>) {
+        self.avisado = None;
+        (self.lista.clone(), self.buscado, self.error.clone())
+    }
+
+    /// Guarda lo leído y dice si hay que avisar a la ventana. Un volante puede mandar mil
+    /// mensajes por segundo: con un aviso por dibujo alcanza, porque se dibuja lo último.
+    fn anotar(&mut self, a: &Aparato) -> bool {
+        let Some(v) = self.lista.iter_mut().find(|v| v.ruta == a.ruta) else { return false };
+        if v.ejes == a.ejes && v.apretados == a.apretados {
+            return false;
+        }
+        v.ejes.clone_from(&a.ejes);
+        v.apretados.clone_from(&a.apretados);
+        if self.avisado.is_some_and(|t| t.elapsed() < Duration::from_millis(50)) {
+            return false;
+        }
+        self.avisado = Some(Instant::now());
+        true
+    }
+
+    /// Cambia la lista sin pisar lo que se leyó mientras se buscaba.
+    fn poner(&mut self, mut l: Vec<Aparato>) -> bool {
+        for a in &mut l {
+            if let Some(v) = self.lista.iter().find(|v| v.ruta == a.ruta) {
+                a.clone_from(v);
+            }
+        }
+        let cambio = self.lista != l || !self.buscado;
+        (self.lista, self.buscado) = (l, true);
+        cambio
+    }
 }
 
 pub enum Orden {
@@ -391,11 +432,6 @@ impl Formato {
     }
 }
 
-struct Abierto {
-    d: HidDevice,
-    f: Formato,
-}
-
 // ---------- Ajustes de Logitech ----------
 
 /// Volantes clásicos: siete bytes, con el número de informe 0 delante.
@@ -474,11 +510,11 @@ pub struct Control {
 }
 
 impl Control {
-    pub fn iniciar(avisar: impl Fn() + Send + 'static) -> Self {
+    pub fn iniciar(avisar: impl Fn() + Send + Sync + 'static) -> Self {
         let vista = Arc::new(Mutex::new(Vista::default()));
         let (tx, rx) = channel();
         let v = vista.clone();
-        std::thread::spawn(move || trabajar(rx, v, avisar));
+        std::thread::spawn(move || trabajar(rx, v, Arc::new(avisar)));
         Self { vista, tx }
     }
 
@@ -493,7 +529,7 @@ impl Control {
         } else {
             vec![]
         };
-        Self { vista: Arc::new(Mutex::new(Vista { lista, buscado: true, error: None })), tx: channel().0 }
+        Self { vista: Arc::new(Mutex::new(Vista { lista, buscado: true, ..Default::default() })), tx: channel().0 }
     }
 
     pub fn enviar(&self, o: Orden) {
@@ -553,26 +589,80 @@ fn escribir(api: &HidApi, a: &mut Aparato, o: &Orden) -> Result<(), String> {
     }
 }
 
-fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
-    let Ok(mut api) = HidApi::new() else { return };
+/// Lee un aparato en su propio hilo: Windows lo despierta apenas llega cada mensaje.
+struct Lector {
+    sigue: Arc<AtomicBool>,
+    hilo: JoinHandle<()>,
+}
+
+impl Lector {
+    fn iniciar(d: HidDevice, f: Formato, a: Aparato, vista: Arc<Mutex<Vista>>, avisar: Avisar) -> Self {
+        let sigue = Arc::new(AtomicBool::new(true));
+        let s = sigue.clone();
+        Self { sigue, hilo: std::thread::spawn(move || leer(|b, ms| d.read_timeout(b, ms).ok(), &f, a, &s, &vista, &avisar)) }
+    }
+}
+
+impl Drop for Lector {
+    fn drop(&mut self) {
+        self.sigue.store(false, Ordering::Relaxed);
+    }
+}
+
+/// `recibir` espera un mensaje hasta tantos milisegundos; `None` es que se desconectó.
+fn leer(mut recibir: impl FnMut(&mut [u8], i32) -> Option<usize>, f: &Formato, mut a: Aparato, sigue: &AtomicBool, vista: &Mutex<Vista>, avisar: &Avisar) {
+    let mut b = [0; 1024];
+    while sigue.load(Ordering::Relaxed) {
+        // Se espera el primero y se vacía la cola: importan los últimos valores.
+        let mut espera = 100;
+        for _ in 0..64 {
+            match recibir(&mut b[..1023], espera) {
+                Some(0) => break,
+                Some(n) => {
+                    // hidapi quita el número de informe cuando es 0, y HidP lo necesita.
+                    let sin = n < f.largo;
+                    if sin {
+                        b.copy_within(0..n, 1);
+                        b[0] = 0;
+                    }
+                    f.aplicar(&mut b[..n + sin as usize], &mut a);
+                }
+                // Se desconectó: el buscador lo vuelve a abrir si regresa.
+                None => return,
+            }
+            espera = 0;
+        }
+        if sigue.load(Ordering::Relaxed) && vista.lock().unwrap().anotar(&a) {
+            avisar();
+        }
+    }
+}
+
+type Avisar = Arc<dyn Fn() + Send + Sync>;
+
+/// Cada cuánto se mira si se conectó o desconectó algo.
+const MIRAR: Duration = Duration::from_secs(2);
+
+fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
+    let Ok(mut aparatos) = Aparatos::nuevo() else { return };
     let mut activa = false;
-    let mut abiertos: BTreeMap<String, Abierto> = BTreeMap::new();
+    let mut lectores: BTreeMap<String, Lector> = BTreeMap::new();
     let mut proxima = Instant::now();
     loop {
-        let espera = if activa { Duration::from_millis(12) } else { Duration::from_secs(3600) };
+        let espera = if activa { proxima.saturating_duration_since(Instant::now()) } else { Duration::from_secs(3600) };
         match rx.recv_timeout(espera) {
             Ok(Orden::Activa(a)) => {
                 activa = a;
                 proxima = Instant::now();
                 if !activa {
-                    abiertos.clear();
+                    lectores.clear();
                 }
             }
             Ok(o) => {
                 let (Orden::Giro(r, _) | Orden::Centrado(r, _) | Orden::Fuerza(r, _)) = &o else { continue };
                 let a = vista.lock().unwrap().lista.iter().find(|a| a.ruta == *r).cloned();
                 if let Some(mut a) = a {
-                    let e = escribir(&api, &mut a, &o).err();
+                    let e = escribir(&aparatos.api, &mut a, &o).err();
                     let mut v = vista.lock().unwrap();
                     v.error = e;
                     if let Some(x) = v.lista.iter_mut().find(|x| x.ruta == a.ruta) {
@@ -585,64 +675,34 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
-        if !activa {
+        if !activa || Instant::now() < proxima {
             continue;
         }
-        if Instant::now() >= proxima {
-            proxima = Instant::now() + Duration::from_secs(5);
-            let _ = api.refresh_devices();
-            let viejos = vista.lock().unwrap().lista.clone();
-            let mut l = buscar(&api, &viejos);
-            abiertos.retain(|r, _| l.iter().any(|a| a.ruta == *r));
-            for a in &mut l {
-                if !abiertos.contains_key(&a.ruta) {
-                    let d = std::ffi::CString::new(a.ruta.as_str()).ok().and_then(|c| api.open_path(&c).ok()).filter(|d| d.set_blocking_mode(false).is_ok());
-                    let x = d.zip(Formato::leer(&a.ruta));
-                    a.cerrado = x.is_none();
-                    if let Some((d, f)) = x {
-                        a.botones = f.botones;
-                        abiertos.insert(a.ruta.clone(), Abierto { d, f });
-                    }
-                }
-            }
-            let mut v = vista.lock().unwrap();
-            let cambio = v.lista != l || !v.buscado;
-            v.lista = l;
-            v.buscado = true;
-            drop(v);
-            if cambio {
-                avisar();
-            }
-        }
+        proxima = Instant::now() + MIRAR;
+        lectores.retain(|_, l| !l.hilo.is_finished());
+        let renovada = aparatos.renovar().unwrap_or(false);
         let mut cambio = false;
-        for (r, x) in &abiertos {
-            let Some(mut a) = vista.lock().unwrap().lista.iter().find(|a| a.ruta == *r).cloned() else { continue };
-            let antes = a.clone();
-            let mut b = [0; 1024];
-            // Se vacía la cola: importan los últimos valores.
-            for _ in 0..64 {
-                match x.d.read(&mut b) {
-                    Ok(n) if n > 0 => {
-                        // hidapi quita el número de informe cuando es 0, y HidP lo necesita.
-                        let sin = n < x.f.largo;
-                        if sin {
-                            b.copy_within(0..n, 1);
-                            b[0] = 0;
-                        }
-                        x.f.aplicar(&mut b[..n + sin as usize], &mut a);
-                    }
-                    Ok(_) => break,
-                    Err(_) => {
-                        proxima = Instant::now();
-                        break;
-                    }
+        if renovada || !vista.lock().unwrap().buscado {
+            let viejos = vista.lock().unwrap().lista.clone();
+            let l = buscar(&aparatos.api, &viejos);
+            lectores.retain(|r, _| l.iter().any(|a| a.ruta == *r));
+            cambio = vista.lock().unwrap().poner(l);
+        }
+        // Los que faltan abrir: nuevos, reconectados o que otro programa tenía tomados.
+        let faltan: Vec<_> = vista.lock().unwrap().lista.iter().filter(|a| !lectores.contains_key(&a.ruta)).cloned().collect();
+        for mut a in faltan {
+            let d = std::ffi::CString::new(a.ruta.as_str()).ok().and_then(|c| aparatos.api.open_path(&c).ok());
+            let x = d.zip(Formato::leer(&a.ruta));
+            let botones = x.as_ref().map_or(a.botones, |x| x.1.botones);
+            if (a.cerrado, a.botones) != (x.is_none(), botones) {
+                cambio = true;
+                (a.cerrado, a.botones) = (x.is_none(), botones);
+                if let Some(v) = vista.lock().unwrap().lista.iter_mut().find(|v| v.ruta == a.ruta) {
+                    (v.cerrado, v.botones) = (a.cerrado, a.botones);
                 }
             }
-            if a != antes {
-                cambio = true;
-                if let Some(v) = vista.lock().unwrap().lista.iter_mut().find(|v| v.ruta == *r) {
-                    *v = a;
-                }
+            if let Some((d, f)) = x {
+                lectores.insert(a.ruta.clone(), Lector::iniciar(d, f, a, vista.clone(), avisar.clone()));
             }
         }
         if cambio {
@@ -686,6 +746,28 @@ mod pruebas {
     }
 
     #[test]
+    fn un_aviso_por_dibujo() {
+        let c = Control::simulado(true);
+        let mut v = c.vista.lock().unwrap();
+        let mut a = v.lista[0].clone();
+        assert!(!v.anotar(&a));
+        a.ejes[0].1 = 0.1;
+        assert!(v.anotar(&a));
+        a.ejes[0].1 = 0.2;
+        // La ventana aún no dibujó: no hace falta otro aviso, y verá el último valor.
+        assert!(!v.anotar(&a));
+        assert_eq!(v.mirar().0[0].ejes[0].1, 0.2);
+        a.ejes[0].1 = 0.3;
+        assert!(v.anotar(&a));
+        // Una búsqueda que empezó antes no trae de vuelta valores viejos.
+        let mut l = v.lista.clone();
+        l[0].ejes[0].1 = 0.9;
+        l.pop();
+        assert!(v.poner(l));
+        assert_eq!((v.lista.len(), v.lista[0].ejes[0].1), (2, 0.3));
+    }
+
+    #[test]
     fn aprende_un_pedal() {
         // Suelto en 1, como en los Logitech; el volante se mueve un poco en el medio.
         let mut a = Aprendiz::nuevo(&[(EJE_X, 0.5), (0x1_0031, 1.0)]);
@@ -726,6 +808,57 @@ mod pruebas {
         let mut l = vec![HIDP_BUTTON_CAPS::default(); n as usize];
         let _ = unsafe { HidP_GetButtonCaps(HidP_Input, l.as_mut_ptr(), &mut n, f.datos) };
         l.iter().find(|b| b.UsagePage == 9).unwrap().ReportID
+    }
+
+    /// Demora desde que llega un mensaje hasta que la ventana puede dibujarlo, con un aparato
+    /// de mentira que manda mil por segundo y el formato de un mouse real.
+    #[test]
+    #[ignore]
+    fn demora_de_lectura() {
+        let api = HidApi::new().unwrap();
+        let d = api.device_list().find(|d| d.usage_page() == 1 && d.usage() == 2).unwrap();
+        let f = Formato::leer(&d.path().to_string_lossy()).unwrap();
+        let (id, largo, datos) = (informe(&f), f.largo, f.datos);
+        let mensaje = |b: u16| {
+            let mut m = vec![0; largo];
+            m[0] = id;
+            let (mut u, mut n) = ([b], 1);
+            assert_eq!(unsafe { HidP_SetUsages(HidP_Input, 9, None, u.as_mut_ptr(), &mut n, datos, &mut m) }, HIDP_STATUS_SUCCESS);
+            m
+        };
+        let c = Control::simulado(true);
+        let a = c.vista.lock().unwrap().lista[0].clone();
+        let (tx, rx) = channel::<Vec<u8>>();
+        let (sigue, vista) = (Arc::new(AtomicBool::new(true)), c.vista.clone());
+        let hilo = std::thread::spawn(move || {
+            let recibir = |b: &mut [u8], ms: i32| match rx.recv_timeout(Duration::from_millis(ms as u64)) {
+                Ok(m) => {
+                    b[..m.len()].copy_from_slice(&m);
+                    Some(m.len())
+                }
+                Err(RecvTimeoutError::Timeout) => Some(0),
+                Err(_) => None,
+            };
+            let avisar: Avisar = Arc::new(|| {});
+            leer(recibir, &f, a, &sigue, &vista, &avisar);
+        });
+        let mut l = Vec::new();
+        for i in 0..3000u16 {
+            let b = 1 + i % 2;
+            let t = Instant::now();
+            tx.send(mensaje(b)).unwrap();
+            while c.vista.lock().unwrap().lista[0].apretados != [b] {
+                assert!(t.elapsed() < Duration::from_secs(1));
+                std::hint::spin_loop();
+            }
+            l.push(t.elapsed());
+            while t.elapsed() < Duration::from_millis(1) {}
+        }
+        l.sort();
+        println!("mitad {:?}, 99 % {:?}, peor {:?}", l[1500], l[2970], l[2999]);
+        assert!(l[2970] < Duration::from_millis(2));
+        drop(tx);
+        hilo.join().unwrap();
     }
 
     /// Lee los controles de juego conectados durante un segundo. No les escribe nada.

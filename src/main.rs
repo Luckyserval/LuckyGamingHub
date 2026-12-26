@@ -3,6 +3,7 @@
 mod a50;
 mod acciones;
 mod actualizar;
+mod aparatos;
 mod audio;
 mod auriculares;
 mod camara;

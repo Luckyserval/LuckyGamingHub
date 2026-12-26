@@ -5,6 +5,7 @@
 
 mod modelos;
 
+use crate::aparatos::Aparatos;
 use hidapi::{HidApi, HidDevice};
 use modelos::{RATONES, TECLADOS};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
@@ -288,7 +289,7 @@ impl Drop for Control {
 }
 
 fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
-    let mut api = HidApi::new().ok();
+    let mut aparatos = Aparatos::nuevo().ok();
     let mut primera = true;
     loop {
         let orden = match rx.recv_timeout(if primera { Duration::ZERO } else { CADA }) {
@@ -297,8 +298,9 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
             Err(RecvTimeoutError::Timeout) => None,
         };
         primera = false;
-        let Some(api) = &mut api else { continue };
-        let _ = api.refresh_devices();
+        let Some(aparatos) = &mut aparatos else { continue };
+        let _ = aparatos.renovar();
+        let api = &aparatos.api;
         let hay = |pid| api.device_list().any(|d| d.vendor_id() == RAZER && d.product_id() == pid);
         let mut nueva = Vista::default();
         let mut anotar = |r: Result<(), Fallo>| match r {

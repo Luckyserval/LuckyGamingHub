@@ -4,6 +4,7 @@
 //! que documenta HeadsetControl (https://github.com/Sapd/HeadsetControl). El código es propio.
 //! A los demás no se les manda nada: solo se los nombra.
 
+use crate::aparatos::Aparatos;
 use hidapi::HidApi;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -324,7 +325,7 @@ impl Drop for Control {
 }
 
 fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
-    let Ok(mut api) = HidApi::new() else { return };
+    let Ok(mut aparatos) = Aparatos::nuevo() else { return };
     let mut espera = Duration::ZERO;
     let mut antes = Vec::new();
     let mut leido = std::time::Instant::now();
@@ -334,7 +335,7 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
         match rx.recv_timeout(espera) {
             Ok(Orden::Voz(n, v)) => {
                 if let Some(m) = MODELOS.iter().find(|m| n.ends_with(&format!("Logitech {}", m.nombre))) {
-                    error = poner_voz(&api, m, v).err();
+                    error = poner_voz(&aparatos.api, m, v).err();
                 }
             }
             Ok(Orden::Buscar) => {}
@@ -342,7 +343,8 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
             Err(RecvTimeoutError::Timeout) => pedido = false,
         }
         espera = MIRAR;
-        let _ = api.refresh_devices();
+        let _ = aparatos.renovar();
+        let api = &aparatos.api;
         let mut hay: Vec<_> = api.device_list().map(|d| (d.vendor_id(), d.product_id(), d.usage_page(), d.usage())).collect();
         hay.sort_unstable();
         if !pedido && hay == antes && leido.elapsed() < CADA {
@@ -350,7 +352,7 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: impl Fn()) {
         }
         antes = hay;
         leido = std::time::Instant::now();
-        let nueva = Vista { lista: buscar(&api), teclados: teclados(&api), ratones: ratones(&api), error };
+        let nueva = Vista { lista: buscar(api), teclados: teclados(api), ratones: ratones(api), error };
         *vista.lock().unwrap() = nueva;
         avisar();
     }
