@@ -1,6 +1,7 @@
 //! Página de tabletas gráficas.
 
 use super::*;
+use crate::actualizar::VERSION;
 use crate::tabletas::{self, Ajustes as Tab, DESCARGAS, Modelo, Modo, Pantalla, Tableta};
 
 /// Un trazo de la hoja de prueba: lugar dentro de la hoja y presión.
@@ -15,8 +16,14 @@ pub struct Pagina {
     trazos: Vec<Trazo>,
     /// Última presión recibida; `None` si no llega ninguna.
     presion: Option<f32>,
+    /// La mayor de la prueba, y cuándo llegó el último toque del lápiz.
+    mayor: f32,
+    /// El lápiz apoyó dentro de la hoja. Flotando también manda movimientos, sin presión: no son trazos.
+    apoyado: bool,
+    toque: Option<std::time::Instant>,
     pantallas: Vec<Pantalla>,
     miradas: Option<std::time::Instant>,
+    copiado: Option<std::time::Instant>,
     /// Imagen de la pantalla elegida, y la que va llegando de otro hilo.
     imagen: Option<(Pantalla, TextureHandle)>,
     llega: std::sync::Arc<std::sync::Mutex<Llegada>>,
@@ -260,6 +267,34 @@ fn nombrar(a: &Accion) -> String {
     }
 }
 
+/// Dónde se elige Windows Ink en cada programa.
+const PROGRAMAS: [(&str, &str); 4] = [
+    ("Clip Studio Paint:", "Archivo > Preferencias > Tableta, y elige «Tablet PC» en vez de «WinTab»."),
+    ("Krita:", "Preferencias > Configurar Krita > Ajustes de la tableta, y elige «Windows 8+ Pointer Input»."),
+    ("Photoshop:", "usa Windows Ink si no se lo cambió. Revisa que «Usar WinTab» no esté marcado en Preferencias > Herramientas, y si alguien creó un archivo PSUserConfig.txt para usar WinTab, quítalo."),
+    ("Otros:", "busca «Windows Ink», «Tablet PC» o «Pointer» en sus ajustes de tableta o lápiz. Si solo admite WinTab, usa el controlador de la marca y desmarca «Manejarla con esta app»."),
+];
+
+/// Por qué la hoja no recibió presión, según lo que se sabe de la tableta.
+fn sin_presion(l: &[Tableta], ajustes: &std::collections::BTreeMap<String, Tab>) -> &'static str {
+    let Some(t) = l.iter().find(|t| t.manejada).or(l.iter().find(|t| t.modelo.is_some())).or(l.first()) else {
+        return "No llega presión: Windows no ve ninguna tableta, esto parece un mouse.";
+    };
+    if t.modelo.is_none() {
+        return "No llega presión. Activa «Windows Ink» en el programa de su marca.";
+    }
+    if !t.manejada {
+        return "No llega presión. Marca arriba «Manejarla con esta app», o activa «Windows Ink» en el programa de su marca.";
+    }
+    if ajustes.get(&t.nombre).is_some_and(|a| a.modo != Modo::Lapiz) {
+        return "No llega presión: en «Cómo se comporta» elige «Lápiz». Los otros dos modos no la usan.";
+    }
+    if t.muestra.mayor == 0 {
+        return "La tableta no manda la presión. Cierra el programa de su marca, reconéctala y, si sigue, copia el diagnóstico.";
+    }
+    "La tableta manda la presión, pero no llega a Windows. Puede haber otro programa manejándola: ciérralo o copia el diagnóstico."
+}
+
 /// El área no puede salirse de la tableta.
 fn acomodar(a: &mut Tab, m: &Modelo) {
     if let Some([x, y, w, h]) = &mut a.area {
@@ -313,7 +348,7 @@ impl App {
                 suave(ui, if buscado { "No hay ninguna tableta conectada. Conecta una por USB y aparece sola." } else { "Buscando…" });
                 ui.add_space(8.0);
             }
-            self.hoja(ui);
+            self.hoja(ui, &lista);
             self.controladores(ui, &lista);
             self.catalogo(ui);
             let t = RichText::new("Modelos y formatos: datos de OpenTabletDriver (LGPL-3.0)").size(9.0).color(tema().suave.gamma_multiply(0.7));
@@ -591,25 +626,55 @@ impl App {
         r.or(elegido)
     }
 
+    fn diagnostico(&self, lista: &[Tableta]) -> String {
+        let mut t = format!("LuckyHub {VERSION}, diagnóstico de tabletas\n");
+        for x in lista {
+            t += &format!("\n{}\n  partes: {}\n", x.nombre, x.partes);
+            let a = self.cfg.tabletas.get(&x.nombre).cloned().unwrap_or_default();
+            t += &format!("  manejada: {} · marcada: {} · modo: {:?} · error: {}\n", x.manejada, a.maneja, a.modo, x.error.as_deref().unwrap_or("no"));
+            t += &format!("  curva: {:?} · giro: {} · corregir: {:?} · área: {:?}\n", a.curva, a.giro, a.corregir, a.area);
+            if let Some(m) = x.modelo {
+                t += &format!("  mayor presión recibida: {} de {} · pantalla propia: {}\n", x.muestra.mayor, m.presion, tabletas::propia(m, &self.tab.pantallas).map_or("no".into(), |i| (i + 1).to_string()));
+            }
+            for (n, e) in x.muestra.tipos.values() {
+                t += &format!("  {n} × {e}\n");
+            }
+        }
+        t += &format!("\nhoja de prueba: {} trazos, presión máxima {:.0} %\n", self.tab.trazos.len(), self.tab.mayor * 100.0);
+        for (i, p) in self.tab.pantallas.iter().enumerate() {
+            t += &format!("pantalla {}: {} × {}, {} × {} mm{}\n", i + 1, p.ancho, p.alto, p.mm.0, p.mm.1, if p.principal { ", principal" } else { "" });
+        }
+        let l: Vec<&str> = self.tab.programas.iter().flatten().map(|p| p.0.as_str()).collect();
+        t + &format!("programas de tabletas: {} · WinTab: {}\n", if l.is_empty() { "ninguno".into() } else { l.join(", ") }, if tabletas::hay_wintab() { "sí" } else { "no" })
+    }
+
     /// Hoja para probar la presión, con cualquier tableta y cualquier controlador.
-    fn hoja(&mut self, ui: &mut Ui) {
+    fn hoja(&mut self, ui: &mut Ui, lista: &[Tableta]) {
         tarjeta(ui, "Probar el lápiz", |ui| {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 190.0), Sense::drag());
             let mut tocado = false;
             for e in ui.input(|i| i.events.clone()) {
                 let Event::Touch { pos, phase, force, .. } = e else { continue };
                 tocado = true;
+                self.tab.toque = Some(std::time::Instant::now());
                 if phase == TouchPhase::Start && r.contains(pos) {
+                    self.tab.apoyado = true;
                     self.tab.trazos.push(Vec::new());
                 }
-                if matches!(phase, TouchPhase::Start | TouchPhase::Move) && r.contains(pos) {
+                if matches!(phase, TouchPhase::End | TouchPhase::Cancel) {
+                    self.tab.apoyado = false;
+                }
+                if self.tab.apoyado && r.contains(pos) {
                     self.tab.presion = force;
+                    self.tab.mayor = self.tab.mayor.max(force.unwrap_or(0.0));
                     if let Some(t) = self.tab.trazos.last_mut() {
                         t.push((pos - r.min, force.unwrap_or(0.4)));
                     }
                 }
             }
-            // Sin toques, vale el puntero: así llega una tableta en modo mouse.
+            // Sin toques, vale el puntero: así llega una tableta en modo mouse. El lápiz también mueve el
+            // puntero un instante después: eso no es otro trazo.
+            tocado |= self.tab.toque.is_some_and(|t| t.elapsed().as_millis() < 700);
             if !tocado && let Some(p) = resp.interact_pointer_pos() {
                 if resp.drag_started() {
                     self.tab.presion = None;
@@ -640,12 +705,36 @@ impl App {
             ui.horizontal(|ui| {
                 if ui.add_enabled(!self.tab.trazos.is_empty(), Button::new("Limpiar")).clicked() {
                     self.tab.trazos.clear();
-                    self.tab.presion = None;
+                    (self.tab.presion, self.tab.mayor) = (None, 0.0);
                 }
-                match (self.tab.presion, self.tab.trazos.is_empty()) {
-                    (Some(f), _) => suave(ui, &format!("Llega la presión: {:.0} %", f * 100.0)),
-                    (None, false) => suave(ui, "No llega presión. Con una tableta, activa «Windows Ink» en el programa de su marca."),
-                    _ => {}
+                match self.tab.trazos.is_empty() {
+                    false if self.tab.mayor > 0.0 => {
+                        ui.colored_label(tema().bien, format!("La presión llega a Windows. Máxima: {:.0} %", self.tab.mayor * 100.0));
+                    }
+                    false => {
+                        ui.colored_label(tema().flecha, sin_presion(lista, &self.cfg.tabletas));
+                    }
+                    true => {}
+                }
+            });
+            ui.add_space(6.0);
+            CollapsingHeader::new("Aquí hay presión, pero en mi programa de dibujo no").show(ui, |ui| {
+                suave(ui, "El programa tiene que tomar el lápiz de Windows (Windows Ink) y no de WinTab. Después de cambiarlo, ciérralo y ábrelo de nuevo:");
+                for (n, t) in PROGRAMAS {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(n).strong());
+                        suave(ui, t);
+                    });
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button("Copiar diagnóstico").on_hover_text("Modelo, ajustes y ejemplos de lo que manda la tableta, para pegarlos en un mensaje. No incluye nada personal").clicked() {
+                    ui.ctx().copy_text(self.diagnostico(lista));
+                    self.tab.copiado = Some(std::time::Instant::now());
+                }
+                if self.tab.copiado.is_some_and(|t| t.elapsed().as_secs() < 4) {
+                    suave(ui, "Copiado. Dibuja un poco antes de copiarlo, para que tenga datos.");
                 }
             });
         });

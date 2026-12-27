@@ -1,6 +1,6 @@
 [package]
 name = "lucky-gaming-hub"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 description = "Cámara, auriculares, mouse, teclado, volante y tableta en una sola ventana"
 

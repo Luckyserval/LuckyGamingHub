@@ -1015,7 +1015,10 @@ impl App {
 #[cfg(debug_assertions)]
 fn foto(ctx: &Context) {
     let Ok(ruta) = std::env::var("LUCKY_FOTO") else { return };
-    if ctx.cumulative_frame_nr() == 12 {
+    // `LUCKY_ESPERA=segundos` da tiempo a tocar algo antes.
+    static LISTA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let espera = std::env::var("LUCKY_ESPERA").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    if ctx.cumulative_frame_nr() >= 12 && ctx.input(|i| i.time) >= espera && !LISTA.swap(true, std::sync::atomic::Ordering::Relaxed) {
         ctx.request_screenshot(move |i| {
             let [w, h] = i.resolution();
             let _ = std::fs::write(format!("{ruta}.{w}x{h}"), i.as_raw());

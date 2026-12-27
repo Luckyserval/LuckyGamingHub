@@ -273,11 +273,38 @@ pub struct Tableta {
     pub teclas: u32,
     /// Hacia dónde giró cada rueda, sumando pasos.
     pub ruedas: [i32; 2],
+    /// Partes USB que se ven, para el diagnóstico.
+    pub partes: String,
+    pub muestra: Muestra,
 }
 
 impl Tableta {
     fn nueva(modelo: Option<&'static Modelo>, nombre: &str, marca: &str) -> Self {
-        Self { modelo, nombre: nombre.into(), marca: marca.into(), manejada: false, error: None, lapiz: None, teclas: 0, ruedas: [0; 2] }
+        Self { modelo, nombre: nombre.into(), marca: marca.into(), manejada: false, error: None, lapiz: None, teclas: 0, ruedas: [0; 2], partes: String::new(), muestra: Muestra::default() }
+    }
+}
+
+/// Lo que mandó la tableta desde que se la maneja: la mayor presión cruda y un ejemplo de cada tipo de mensaje.
+#[derive(Clone, Debug, Default)]
+pub struct Muestra {
+    pub mayor: u32,
+    pub tipos: BTreeMap<[u8; 2], (u32, String)>,
+}
+
+impl Muestra {
+    fn sumar(&mut self, d: &[u8], i: Option<&Informe>) {
+        let p = i.and_then(|i| i.lapiz).map_or(0, |l| l.presion);
+        let clave = [d.first().copied().unwrap_or(0), d.get(1).copied().unwrap_or(0)];
+        if self.tipos.len() >= 24 && !self.tipos.contains_key(&clave) {
+            return;
+        }
+        let t = self.tipos.entry(clave).or_default();
+        t.0 = t.0.saturating_add(1);
+        // De los mensajes del lápiz interesa el de más presión; de los demás, el primero.
+        if t.1.is_empty() || p > self.mayor {
+            t.1 = d.iter().take(20).map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(" ");
+        }
+        self.mayor = self.mayor.max(p);
     }
 }
 
@@ -457,7 +484,11 @@ fn mirar(a: &Aparatos) -> Vec<(Tableta, Partes)> {
     let mut leidos: BTreeMap<(std::ffi::CString, i32), Option<String>> = BTreeMap::new();
     let conocidas = reconocer(&l, |h, i| leidos.entry((h.ruta.clone(), i)).or_insert_with(|| abiertos.get(&h.ruta)?.texto(i)).clone());
     let mut ya: HashSet<(u16, u16)> = conocidas.iter().flat_map(|c| &c.1).map(|(_, i)| (i.v, i.p)).collect();
-    let mut r: Vec<_> = conocidas.into_iter().map(|(m, p)| (Tableta::nueva(Some(m), &m.nombre, &m.marca), p)).collect();
+    let partes = |v: u16, p: u16| {
+        let l: Vec<String> = l.iter().filter(|h| (h.vid, h.pid) == (v, p)).map(|h| format!("{v:04X}:{p:04X} «{}» {}/{}", h.producto, h.entrada, h.salida)).collect();
+        l.join(", ")
+    };
+    let mut r: Vec<_> = conocidas.into_iter().map(|(m, p)| (Tableta { partes: partes(p[0].1.v, p[0].1.p), ..Tableta::nueva(Some(m), &m.nombre, &m.marca) }, p)).collect();
     for h in &l {
         let marca = FABRICANTES.iter().find(|f| f.0 == h.vid).map(|f| f.1);
         if (marca.is_none() && !lapices.contains(&(h.vid, h.pid))) || !ya.insert((h.vid, h.pid)) {
@@ -469,7 +500,7 @@ fn mirar(a: &Aparatos) -> Vec<(Tableta, Partes)> {
             (None, "") => "Lápiz o tableta genérica".into(),
             (_, p) => p.into(),
         };
-        r.push((Tableta::nueva(None, &n, marca.unwrap_or_default()), Vec::new()));
+        r.push((Tableta { partes: partes(h.vid, h.pid), ..Tableta::nueva(None, &n, marca.unwrap_or_default()) }, Vec::new()));
     }
     r
 }
@@ -492,6 +523,7 @@ struct Motor {
     resto: i32,
     visto: Instant,
     medida: Instant,
+    muestra: Muestra,
 }
 
 /// Números con los que cada botón pide su acción: lejos de los del mouse.
@@ -507,7 +539,7 @@ impl Motor {
     fn nuevo(m: &'static Modelo, a: Ajustes) -> Self {
         let pantalla = elegida(m, a.pantalla.as_deref(), &pantallas());
         let ya = Instant::now();
-        Self { m, a, salida: Salida::default(), pantalla, vista: Lapiz::default(), dentro: false, lugar: None, antes: None, botones: 0, teclas: 0, ruedas: [0; 2], anillo: None, resto: 0, visto: ya, medida: ya }
+        Self { m, a, salida: Salida::default(), pantalla, vista: Lapiz::default(), dentro: false, lugar: None, antes: None, botones: 0, teclas: 0, ruedas: [0; 2], anillo: None, resto: 0, visto: ya, medida: ya, muestra: Muestra::default() }
     }
 
     fn recibir(&mut self, i: Informe) {
@@ -730,7 +762,9 @@ fn leer(d: HidDevice, i: &Identidad, largo: usize, principal: bool, motor: &Mute
         b[0] = 0;
         let datos = if n + 1 == largo { &b[..=n] } else { &b[1..=n] };
         let datos = if i.salta { &datos[1..] } else { datos };
-        if let Some(r) = informes::leer(&i.familia, datos, &mut memoria) {
+        let r = informes::leer(&i.familia, datos, &mut memoria);
+        m.muestra.sumar(datos, r.as_ref());
+        if let Some(r) = r {
             m.recibir(r);
         }
         drop(m);
@@ -781,6 +815,9 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, mut ajustes: BTreeMap
                 if let Some(p) = puestas.iter().find(|p| p.nombre == t.nombre) {
                     let m = p.motor.lock().unwrap();
                     (t.manejada, t.lapiz, t.teclas, t.ruedas) = (true, m.dentro.then_some(m.vista), m.teclas, m.ruedas);
+                    if ver {
+                        t.muestra = m.muestra.clone();
+                    }
                 }
             }
             resumen(&v) != antes
@@ -817,6 +854,11 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, mut ajustes: BTreeMap
             }
         }
     }
+}
+
+/// Los programas que piden la presión a la manera antigua (WinTab) usan este archivo, que deja el controlador de la marca.
+pub fn hay_wintab() -> bool {
+    std::env::var_os("SystemRoot").is_some_and(|r| PathBuf::from(r).join(r"System32\Wintab32.dll").exists())
 }
 
 /// Programas de tabletas instalados, según el menú Inicio.
@@ -939,6 +981,19 @@ mod pruebas {
         assert_eq!(propia(m, &[monitor, tercera.clone(), Pantalla { mm: (0, 0), ..p.clone() }]), None);
         assert_eq!(leer([2, 0xF0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0]).teclas, Some(0x80));
         assert!(leer([2, 0xC0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]).fuera);
+    }
+
+    #[test]
+    fn muestra_de_mensajes() {
+        let (mut m, mut v) = (Muestra::default(), informes::Memoria::default());
+        for d in [[2, 0xA0, 0, 0, 0, 0, 0, 0x20, 0, 0, 0, 0], [2, 0xA1, 0, 0, 0, 0, 9, 0x20, 0, 0, 0, 0], [2, 0xA1, 0, 0, 0, 0, 5, 0x20, 0, 0, 0, 0], [2, 0xF2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]] {
+            let r = informes::leer("XP_PenOffsetPressure", &d, &mut v);
+            m.sumar(&d, r.as_ref());
+        }
+        assert_eq!((m.mayor, m.tipos.len(), m.tipos[&[2, 0xA1]].0), (9, 3, 2));
+        assert_eq!(m.tipos[&[2, 0xA1]].1, "02 A1 00 00 00 00 09 20 00 00 00 00");
+        (0..200).for_each(|k| m.sumar(&[k, 0], None));
+        assert_eq!(m.tipos.len(), 24);
     }
 
     #[test]
