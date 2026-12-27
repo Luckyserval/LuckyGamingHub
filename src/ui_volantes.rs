@@ -1,8 +1,8 @@
 //! Página de volantes, pedales y cambios.
 
 use super::*;
-use crate::volantes::{self, Ajuste, Aparato, Aprendido, Aprendiz, EJE_X, MARCHAS, Orden, PEDALES, Pedal, Reposo, Tipo};
-use crate::prueba_volante::{Fase, Prueba};
+use crate::volantes::{self, Ajuste, Aparato, Aprendido, Aprendiz, MARCHAS, Orden, PEDALES, Pedal, Reposo, Tipo};
+use crate::prueba_volante::{Fase, Prueba, Sentido};
 use std::time::Instant;
 
 /// Lo que se está identificando, y en qué aparato.
@@ -109,28 +109,32 @@ impl App {
 
     fn probar_volante(&mut self, ui: &mut Ui, a: &Aparato, g: &Aprendido) {
         let ahora = Instant::now();
-        let (mut empezar, mut cerrar, mut terminar) = (false, false, false);
+        let (mut empezar, mut cerrar, mut terminar, mut saltar, mut sentido) = (false, false, false, false, None);
         let p = {
             let mut v = self.volantes.vista.lock().unwrap();
             v.prueba.as_mut().filter(|p| p.ruta == a.ruta).map(|p| {
                 p.avanzar(ahora);
+                if p.fase == Fase::Fuerza && !p.enviada {
+                    p.enviada = true;
+                    self.volantes.enviar(Orden::Probar(a.ruta.clone()));
+                }
                 p.clone()
             })
         };
         ui.add_space(6.0);
         match &p {
-            None => empezar = ui.button("Iniciar prueba").on_hover_text("Mide los pedales sueltos, todo su recorrido y si vuelven, y arma un resumen para copiar").clicked(),
+            None => empezar = ui.button("Iniciar prueba").on_hover_text("Mide los pedales, el giro, los botones y, en los Logitech compatibles, la fuerza. Al final arma un resumen para copiar").clicked(),
             Some(p) if p.fase == Fase::Lista => {
                 let t = p.resumen(a, g);
                 ui.horizontal(|ui| {
-                    if ui.button("Copiar resumen").on_hover_text("No incluye nada personal").clicked() {
-                        ui.ctx().copy_text(t.clone());
+                    if ui.add(super::principal("Copiar resumen completo").min_size(vec2(210.0, 32.0))).on_hover_text("Copia lo de abajo y el detalle técnico: valores en bruto, calibración y mensajes con el volante. No incluye nada personal").clicked() {
+                        ui.ctx().copy_text(p.informe(a, g, &volantes::registro()));
                         self.vol.copiado = Some(ahora);
                     }
                     empezar = ui.button("Repetir la prueba").clicked();
                     cerrar = ui.button("Cerrar").clicked();
                     if self.vol.copiado.is_some_and(|t| t.elapsed().as_secs() < 3) {
-                        ui.colored_label(tema().bien, "Copiado");
+                        ui.colored_label(tema().bien, "Copiado: pégalo en un mensaje");
                     }
                 });
                 ui.add_space(4.0);
@@ -138,30 +142,60 @@ impl App {
             }
             Some(p) => {
                 ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                let de = if a.ajuste == Ajuste::No { 3 } else { 4 };
                 let que = match p.fase {
-                    Fase::Quieto => "1 de 3: no toques nada…",
-                    Fase::Mover => "2 de 3: pisa cada pedal a fondo un par de veces, gira el volante de tope a tope y aprieta los botones y cambios.",
-                    _ => "3 de 3: suelta todo y no toques nada…",
+                    Fase::Quieto => format!("1 de {de}: no toques nada…"),
+                    Fase::Mover => format!("2 de {de}: pisa cada pedal a fondo un par de veces, gira el volante de tope a tope y aprieta los botones y cambios."),
+                    Fase::Soltar => format!("3 de {de}: suelta todo y no toques nada…"),
+                    Fase::Avisar => format!("4 de {de}: el volante dará un tirón suave a cada lado en {}. Apoya las manos sin apretar.", p.falta(ahora)),
+                    Fase::Fuerza => format!("4 de {de}: probando la fuerza…"),
+                    _ => "¿Sentiste los tirones, uno hacia cada lado?".into(),
                 };
                 ui.colored_label(tema().pluma, que);
                 ui.horizontal(|ui| {
                     terminar = p.fase == Fase::Mover && ui.button("Ya moví todo").clicked();
+                    saltar = p.fase == Fase::Avisar && ui.button("Saltar este paso").clicked();
+                    if p.fase == Fase::Preguntar {
+                        for (n, s) in [("Los dos", Sentido::LosDos), ("Uno solo", Sentido::Uno), ("Ninguno", Sentido::Ninguno)] {
+                            if ui.button(n).clicked() {
+                                sentido = Some(s);
+                            }
+                        }
+                    }
                     cerrar = ui.button("Cancelar").clicked();
                 });
             }
         }
         let mut v = self.volantes.vista.lock().unwrap();
         if empezar {
-            v.prueba = Some(Prueba::nueva(&a.ruta, ahora));
+            v.prueba = Some(Prueba::nueva(a, ahora));
+            self.volantes.enviar(Orden::Consultar(a.ruta.clone()));
             self.vol.aprende = None;
         } else if cerrar {
             v.prueba = None;
-        } else if terminar && let Some(p) = &mut v.prueba {
-            p.terminar(ahora);
+        } else if let Some(p) = v.prueba.as_mut().filter(|p| p.ruta == a.ruta) {
+            if terminar {
+                p.terminar(ahora);
+            }
+            if saltar {
+                p.saltar(ahora);
+            }
+            if let Some(s) = sentido {
+                p.sintio(s, ahora);
+            }
         }
     }
 
     fn aprender(&mut self, l: &[Aparato]) {
+        if self.vol.aprende.is_none() {
+            let mut cambio = false;
+            for a in l {
+                cambio |= self.cfg.volantes.get_mut(&a.clave).is_some_and(|g| g.corregir(&a.ejes));
+            }
+            if cambio {
+                self.guardar_cfg();
+            }
+        }
         let listo = match &mut self.vol.aprende {
             None => return,
             Some(Aprende::Pedal(r, p, x)) => l.iter().find(|a| a.ruta == *r).map(|a| {
@@ -208,7 +242,7 @@ impl App {
                 suave(ui, "Mueve o aprieta algo para empezar a verlo.");
             }
             ui.horizontal_top(|ui| {
-                let direccion = a.ejes.iter().find(|e| e.0 == 0x2_00C8).or(a.ejes.iter().find(|e| e.0 == EJE_X && a.tipo == Tipo::Volante));
+                let direccion = a.direccion();
                 if let Some(e) = direccion {
                     volante(ui, e.1, giro);
                     ui.add_space(14.0);
@@ -225,7 +259,7 @@ impl App {
                     }
                 }
                 let usados: Vec<_> = g.pedales.values().map(|r| r.eje).collect();
-                let sueltos: Vec<_> = a.ejes.iter().filter(|e| Some(*e) != direccion && !usados.contains(&e.0) && e.0 < 0x2_0000).collect();
+                let sueltos: Vec<_> = a.ejes.iter().filter(|e| Some(**e) != direccion && !usados.contains(&e.0) && e.0 < 0x2_0000).collect();
                 if !sueltos.is_empty() {
                     ui.vertical(|ui| {
                         suave(ui, "Ejes sin identificar");
@@ -340,6 +374,9 @@ impl App {
         }
         ui.add_space(4.0);
         ui.label(RichText::new("Fuerza del volante (force feedback)").strong());
+        if let Some(e) = &a.fallo {
+            ui.colored_label(tema().mal, format!("No pude hablar con el volante: {e}. Cierra G HUB y los juegos, y reconéctalo."));
+        }
         if let Some(f) = a.fuerza.filter(|_| a.ajuste == Ajuste::Hidpp) {
             fila(ui, "Intensidad general", |ui| {
                 if let Some(v) = deslizar(ui, "fuerza", f as u16, 0..=100, 5, " %") {

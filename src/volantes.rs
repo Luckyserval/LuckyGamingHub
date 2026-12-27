@@ -8,10 +8,10 @@ use crate::aparatos::Aparatos;
 use crate::prueba_volante::{Fase, Prueba};
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::HumanInterfaceDevice::*;
@@ -20,6 +20,39 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::core::HSTRING;
 
 const LOGITECH: u16 = 0x046D;
+
+/// Lo último que se le dijo a los volantes y lo que contestaron, para el informe. No guarda rutas ni números de serie.
+static REGISTRO: LazyLock<(Instant, Mutex<VecDeque<String>>)> = LazyLock::new(|| (Instant::now(), Mutex::default()));
+
+fn registrar(t: &str) {
+    let mut l = REGISTRO.1.lock().unwrap();
+    if l.len() >= 80 {
+        l.pop_front();
+    }
+    l.push_back(format!("[{:.2} s] {t}", REGISTRO.0.elapsed().as_secs_f32()));
+}
+
+pub fn registro() -> Vec<String> {
+    REGISTRO.1.lock().unwrap().iter().cloned().collect()
+}
+
+/// Bytes en hexadecimal, sin los ceros del final.
+fn hexa(b: &[u8]) -> String {
+    let n = b.iter().rposition(|x| *x != 0).map_or(1, |n| n + 1).max(4).min(b.len());
+    b[..n].iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join(" ")
+}
+
+/// Programas de Logitech abiertos: pueden estar usando el volante o pisando sus ajustes.
+fn programas_logitech() -> String {
+    use std::os::windows::process::CommandExt;
+    const SIN_VENTANA: u32 = 0x0800_0000;
+    let Ok(o) = std::process::Command::new("tasklist").args(["/FO", "CSV", "/NH"]).creation_flags(SIN_VENTANA).output() else { return "no se pudo saber".into() };
+    let t = String::from_utf8_lossy(&o.stdout).to_lowercase();
+    let mut l: Vec<_> = t.lines().filter_map(|l| l.split('"').nth(1)).filter(|n| ["lghub", "lcore", "logi"].iter().any(|p| n.starts_with(p))).collect();
+    l.sort();
+    l.dedup();
+    if l.is_empty() { "ninguno".into() } else { l.join(", ") }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tipo {
@@ -257,16 +290,35 @@ impl Aprendido {
     }
 }
 
+impl Aprendido {
+    /// Un pedal no puede estar más suelto que suelto: si pasa por mucho, se lo identificó a medio pisar.
+    /// Un desvío chico es del resorte y no se toca, para no deshacer «Poner en 0 %».
+    pub fn corregir(&mut self, ejes: &[(Eje, f32)]) -> bool {
+        let mut cambio = false;
+        for r in self.pedales.values_mut() {
+            let Some((_, v)) = ejes.iter().find(|e| e.0 == r.eje) else { continue };
+            if (v - r.suelto) / (r.fondo - r.suelto) < -0.12 {
+                r.suelto = *v;
+                cambio = true;
+            }
+        }
+        cambio
+    }
+}
+
 /// Un pedal suelto no vuelve siempre al mismo punto: se lo mira un rato y se guarda el valor más pisado.
-const ASENTAR: Duration = Duration::from_millis(400);
+/// Tiene que estar quieto: si no, se tomaría uno que todavía está subiendo. Con un sensor inquieto se espera hasta `PACIENCIA`.
+const QUIETO: f32 = 0.03;
+const ASENTAR: Duration = Duration::from_millis(800);
+const PACIENCIA: Duration = Duration::from_secs(3);
 const MIRAR_REPOSO: Duration = Duration::from_millis(1200);
 
 /// Aprende un pedal: hay que pisarlo a fondo y soltarlo.
 pub struct Aprendiz {
     base: Vec<(Eje, f32)>,
     mejor: Option<(Eje, f32)>,
-    /// Desde cuándo está suelto, y el valor más pisado desde que se asentó.
-    suelto: Option<(Instant, Option<f32>)>,
+    /// Cuándo se soltó, desde cuándo está quieto, y entre qué valores.
+    suelto: Option<(Instant, Instant, f32, f32)>,
 }
 
 /// El de los dos más cercano al fondo.
@@ -302,12 +354,12 @@ impl Aprendiz {
             self.suelto = None;
             return None;
         }
-        let (desde, visto) = self.suelto.get_or_insert((ahora, None));
-        let pasado = ahora.duration_since(*desde);
-        if pasado >= ASENTAR {
-            *visto = Some(mas_pisado(*visto, v, fondo));
+        let (solto, desde, min, max) = self.suelto.get_or_insert((ahora, ahora, v, v));
+        (*min, *max) = (min.min(v), max.max(v));
+        if *max - *min > QUIETO && ahora.duration_since(*solto) < PACIENCIA {
+            (*desde, *min, *max) = (ahora, v, v);
         }
-        (pasado >= MIRAR_REPOSO).then_some(Recorrido { eje: e, suelto: (*visto)?, fondo })
+        (ahora.duration_since(*desde) >= ASENTAR).then(|| Recorrido { eje: e, suelto: mas_pisado(Some(*min), *max, fondo), fondo })
     }
 }
 
@@ -345,6 +397,10 @@ pub struct Aparato {
     /// Grados y fuerza que informa el propio volante.
     pub giro: Option<u16>,
     pub fuerza: Option<u8>,
+    /// Por qué no se pudo hablar con un volante que informa sus ajustes.
+    pub fallo: Option<String>,
+    /// Cómo son los datos que manda.
+    pub formato: String,
     /// Valores de 0 a 1.
     pub ejes: Vec<(Eje, f32)>,
     pub apretados: Vec<u16>,
@@ -413,6 +469,8 @@ pub enum Orden {
     Fuerza(String, u8),
     Amortiguacion(String, u8),
     Friccion(String, u8),
+    /// Pregunta todo lo que sirve para el informe. No cambia nada.
+    Consultar(String),
     /// Un tirón suave hacia cada lado.
     Probar(String),
     /// Apaga todo lo que empuja o frena.
@@ -423,7 +481,7 @@ impl Orden {
     fn ruta(&self) -> Option<&str> {
         match self {
             Orden::Activa(_) => None,
-            Orden::Giro(r, _) | Orden::Centrado(r, _) | Orden::Fuerza(r, _) | Orden::Amortiguacion(r, _) | Orden::Friccion(r, _) | Orden::Probar(r) | Orden::Soltar(r) => Some(r),
+            Orden::Giro(r, _) | Orden::Centrado(r, _) | Orden::Fuerza(r, _) | Orden::Amortiguacion(r, _) | Orden::Friccion(r, _) | Orden::Probar(r) | Orden::Soltar(r) | Orden::Consultar(r) => Some(r),
         }
     }
 }
@@ -460,6 +518,11 @@ fn normal(v: u32, min: i32, max: i32, bits: u16) -> f32 {
 }
 
 impl Formato {
+    fn texto(&self) -> String {
+        let l: Vec<_> = self.ejes.iter().map(|(e, min, max, bits, _)| format!("{} {min} a {max} ({bits} bits)", nombre_eje(*e))).collect();
+        format!("mensajes de {} bytes, {} botones; {}", self.largo, self.botones, l.join(", "))
+    }
+
     fn leer(ruta: &str) -> Option<Self> {
         unsafe {
             // Acceso cero: alcanza para la descripción y no molesta a quien lo esté usando.
@@ -596,118 +659,153 @@ type Ranuras = BTreeMap<(String, u8), u8>;
 
 /// G920 y G923 de Xbox, por HID++.
 struct Hidpp {
-    d: HidDevice,
-    /// Las otras partes del aparato: los mensajes de 64 bytes entran por una propia.
+    /// Windows separa el canal en partes, una por largo de mensaje, y la respuesta puede llegar por cualquiera.
     partes: Vec<HidDevice>,
     indice: u8,
+    /// Tipo de mensaje que contestó: 0x11 es de 20 bytes y 0x12 de 64.
+    tipo: u8,
 }
 
+/// Busca en un mensaje la respuesta a un pedido: sus datos, o el error que informó el volante.
+fn respuesta(b: &[u8], indice: u8, funcion: u8) -> Option<Result<[u8; 16], u8>> {
+    if b.len() < 7 || !matches!(b[0], 0x11 | 0x12) {
+        return None;
+    }
+    if b[2..4] == [indice, funcion] {
+        let mut r = [0; 16];
+        let n = (b.len() - 4).min(16);
+        r[..n].copy_from_slice(&b[4..4 + n]);
+        return Some(Ok(r));
+    }
+    (b[2..5] == [0xFF, indice, funcion]).then_some(Err(b[5]))
+}
+
+const OCUPADO: u8 = 8;
+
 impl Hidpp {
-    fn abrir(api: &HidApi, pid: u16) -> Option<Self> {
-        let suyas = || api.device_list().filter(|d| d.vendor_id() == LOGITECH && d.product_id() == pid && d.usage_page() >= 0xFF00);
-        suyas().find_map(|i| {
-            let mut h = Self { d: i.open_device(api).ok()?, partes: Vec::new(), indice: 0 };
-            h.indice = h.pedir(0, 0x01, &[0x81, 0x23])?[0];
-            h.partes = suyas().filter(|p| p.path() != i.path()).filter_map(|p| p.open_device(api).ok()).collect();
-            (h.indice != 0).then_some(h)
-        })
+    fn abrir(api: &HidApi, pid: u16) -> Result<Self, String> {
+        let l: Vec<_> = api.device_list().filter(|d| d.vendor_id() == LOGITECH && d.product_id() == pid && d.usage_page() >= 0xFF00).collect();
+        registrar(&format!("canal de ajustes: {}", l.iter().map(|d| format!("{:04X}:{:04X} (parte {})", d.usage_page(), d.usage(), d.interface_number())).collect::<Vec<_>>().join(", ")));
+        if l.is_empty() {
+            return Err("Windows no muestra su canal de ajustes".into());
+        }
+        let partes: Vec<_> = l.iter().filter_map(|d| d.open_device(api).inspect_err(|e| registrar(&format!("no abre {:04X}:{:04X}: {e}", d.usage_page(), d.usage()))).ok()).collect();
+        if partes.is_empty() {
+            return Err("otro programa tiene tomado su canal de ajustes".into());
+        }
+        let cuantas = format!("{} de {} partes abiertas", partes.len(), l.len());
+        let mut h = Self { partes, indice: 0, tipo: 0x11 };
+        let r = h.pedir(0, 0x01, &[0x81, 0x23]).or_else(|_| {
+            h.tipo = 0x12;
+            h.pedir(0, 0x01, &[0x81, 0x23])
+        });
+        h.indice = r.map_err(|e| format!("{e}, {cuantas}"))?[0];
+        if h.indice == 0 { Err("no ofrece los ajustes de fuerza".into()) } else { Ok(h) }
     }
 
-    /// Los efectos con más de 16 datos no entran en un mensaje normal.
-    fn pedir_largo(&self, funcion: u8, args: &[u8]) -> Option<u8> {
+    fn pedir(&self, indice: u8, funcion: u8, args: &[u8]) -> Result<[u8; 16], String> {
+        // Los efectos con más de 16 datos no entran en un mensaje normal.
+        let tipo = if args.len() > 16 { 0x12 } else { self.tipo };
         let mut m = [0; 64];
-        m[..4].copy_from_slice(&[0x12, 0xFF, self.indice, funcion]);
+        m[..4].copy_from_slice(&[tipo, 0xFF, indice, funcion]);
         m[4..4 + args.len()].copy_from_slice(args);
-        let todas = || self.partes.iter().chain([&self.d]);
-        todas().find(|d| d.write(&m).is_ok())?;
+        let m = &m[..if tipo == 0x12 { 64 } else { 20 }];
+        for _ in 0..3 {
+            // Cada parte acepta solo su tipo de mensaje.
+            let mut errores = Vec::new();
+            let parte = self.partes.iter().position(|d| d.write(m).inspect_err(|e| errores.push(e.to_string())).is_ok());
+            registrar(&format!("> {} por la parte {}", hexa(m), parte.map_or(format!("ninguna: {}", errores.join("; ")), |p| (p + 1).to_string())));
+            if parte.is_none() {
+                return Err("no aceptó el mensaje".into());
+            }
+            match self.esperar(indice, funcion) {
+                Some(Ok(r)) => return Ok(r),
+                Some(Err(OCUPADO)) => std::thread::sleep(Duration::from_millis(30)),
+                Some(Err(e)) => return Err(format!("respondió con el error {e}")),
+                None => return Err("no contestó".into()),
+            }
+        }
+        Err("está ocupado".into())
+    }
+
+    fn esperar(&self, indice: u8, funcion: u8) -> Option<Result<[u8; 16], u8>> {
         let limite = Instant::now() + Duration::from_millis(600);
         let mut b = [0; 64];
         while Instant::now() < limite {
-            for d in todas() {
-                let n = d.read_timeout(&mut b, 20).unwrap_or(0);
-                if n >= 5 && b[1..4] == [0xFF, self.indice, funcion] {
-                    return Some(b[4]);
+            for (i, d) in self.partes.iter().enumerate() {
+                let n = d.read_timeout(&mut b, 10).unwrap_or(0);
+                if n > 0 {
+                    registrar(&format!("< {} por la parte {}", hexa(&b[..n]), i + 1));
                 }
-                if n >= 5 && b[2] == 0xFF && b[3] == self.indice {
-                    return None;
+                if let Some(r) = respuesta(&b[..n], indice, funcion) {
+                    return Some(r);
                 }
             }
         }
+        registrar("< nada en 0,6 s");
         None
     }
 
     /// Pone, cambia o quita un efecto que se queda en el volante.
-    fn poner(&self, ruta: &str, tipo: u8, nivel: u8, ranuras: &mut Ranuras) -> bool {
+    fn poner(&self, ruta: &str, tipo: u8, nivel: u8, ranuras: &mut Ranuras) -> Result<(), String> {
         let clave = (ruta.to_string(), tipo);
         if nivel == 0 {
             // Uno puesto antes de abrir la app no se conoce: ese se va con «Quitar las fuerzas».
-            return ranuras.remove(&clave).is_none_or(|r| self.pedir(self.indice, 0x41, &[r]).is_some());
+            return ranuras.remove(&clave).map_or(Ok(()), |r| self.pedir(self.indice, 0x41, &[r]).map(drop));
         }
         // Lo primero que se pone parte de cero, para no sumarse a lo que dejó una sesión anterior.
-        if !ranuras.keys().any(|k| k.0 == ruta) && !self.soltar() {
-            return false;
+        if !ranuras.keys().any(|k| k.0 == ruta) {
+            self.soltar()?;
         }
-        let Some(r) = self.pedir_largo(0x21, &efecto(ranuras.get(&clave).copied().unwrap_or(0), tipo, nivel)) else { return false };
-        if r != 0 {
-            ranuras.insert(clave, r);
+        match self.pedir(self.indice, 0x21, &efecto(ranuras.get(&clave).copied().unwrap_or(0), tipo, nivel))?[0] {
+            0 => Err("no le queda lugar para el efecto".into()),
+            r => {
+                ranuras.insert(clave, r);
+                Ok(())
+            }
         }
-        r != 0
     }
 
     /// Borra todos los efectos. También puede volver al giro y la fuerza de fábrica: se reponen.
-    fn soltar(&self) -> bool {
-        let (giro, fuerza) = self.estado();
-        let bien = self.pedir(self.indice, 0x11, &[]).is_some();
-        if let Some(g) = giro {
-            self.giro(g);
-        }
-        if let Some(f) = fuerza {
-            self.fuerza(f);
-        }
-        bien
+    fn soltar(&self) -> Result<(), String> {
+        let estado = self.estado();
+        self.pedir(self.indice, 0x11, &[])?;
+        let (giro, fuerza) = estado?;
+        self.giro(giro)?;
+        self.fuerza(fuerza)
     }
 
-    fn tirones(&self) -> bool {
-        [-TIRON, TIRON].into_iter().all(|n| {
-            let Some(r) = self.pedir(self.indice, 0x21, &empuje(n, DURA_TIRON.as_millis() as u16)) else { return false };
+    fn tirones(&self) -> Result<(), String> {
+        [-TIRON, TIRON].into_iter().try_for_each(|n| {
+            let r = self.pedir(self.indice, 0x21, &empuje(n, DURA_TIRON.as_millis() as u16))?[0];
             std::thread::sleep(DURA_TIRON + Duration::from_millis(100));
-            r[0] != 0 && self.pedir(self.indice, 0x41, &[r[0]]).is_some()
+            if r == 0 { Err("no le queda lugar para el efecto".into()) } else { self.pedir(self.indice, 0x41, &[r]).map(drop) }
         })
     }
 
-    fn pedir(&self, indice: u8, funcion: u8, args: &[u8]) -> Option<[u8; 16]> {
-        let mut m = [0; 20];
-        m[..4].copy_from_slice(&[0x11, 0xFF, indice, funcion]);
-        m[4..4 + args.len()].copy_from_slice(args);
-        self.d.write(&m).ok()?;
-        let limite = Instant::now() + Duration::from_millis(600);
-        let mut b = [0; 64];
-        while Instant::now() < limite {
-            let n = self.d.read_timeout(&mut b, 100).ok()?;
-            if n >= 20 && b[1..4] == [0xFF, indice, funcion] {
-                return Some(b[4..20].try_into().unwrap());
-            }
-            if n >= 5 && b[2] == 0xFF && b[3] == indice {
-                return None;
-            }
-        }
-        None
-    }
-
-    fn estado(&self) -> (Option<u16>, Option<u8>) {
+    fn estado(&self) -> Result<(u16, u8), String> {
         let dos = |f| self.pedir(self.indice, f, &[]).map(|r| u16::from_be_bytes([r[0], r[1]]));
-        (dos(0x51), dos(0x71).map(|g| (g as u32 * 100 / 0xFFFF) as u8))
+        Ok((dos(0x51)?, (dos(0x71)? as u32 * 100).div_ceil(0xFFFF) as u8))
     }
 
-    fn giro(&self, g: u16) -> bool {
-        self.pedir(self.indice, 0x61, &g.clamp(180, 900).to_be_bytes()).is_some()
+    fn giro(&self, g: u16) -> Result<(), String> {
+        self.pedir(self.indice, 0x61, &g.clamp(180, 900).to_be_bytes()).map(drop)
     }
 
-    fn fuerza(&self, n: u8) -> bool {
+    fn fuerza(&self, n: u8) -> Result<(), String> {
         // Los dos últimos bytes son el refuerzo: se deja como esté.
-        let Some(r) = self.pedir(self.indice, 0x71, &[]) else { return false };
+        let r = self.pedir(self.indice, 0x71, &[])?;
         let [a, b] = ((n.min(100) as u32 * 0xFFFF / 100) as u16).to_be_bytes();
-        self.pedir(self.indice, 0x81, &[a, b, r[2], r[3]]).is_some()
+        self.pedir(self.indice, 0x81, &[a, b, r[2], r[3]]).map(drop)
+    }
+}
+
+impl Aparato {
+    fn poner_estado(&mut self, r: Result<(u16, u8), String>) {
+        (self.giro, self.fuerza, self.fallo) = match r {
+            Ok((g, f)) => (Some(g), Some(f), None),
+            Err(e) => (None, None, Some(e)),
+        };
     }
 }
 
@@ -726,7 +824,7 @@ impl Control {
     }
 
     pub fn simulado(con_aparatos: bool) -> Self {
-        let base = |nombre: &str, tipo| Aparato { ruta: nombre.into(), clave: nombre.into(), nombre: nombre.into(), tipo, ajuste: Ajuste::No, giro: None, fuerza: None, ejes: vec![], apretados: vec![], botones: 0, cerrado: false };
+        let base = |nombre: &str, tipo| Aparato { ruta: nombre.into(), clave: nombre.into(), nombre: nombre.into(), tipo, ajuste: Ajuste::No, giro: None, fuerza: None, fallo: None, formato: String::new(), ejes: vec![], apretados: vec![], botones: 0, cerrado: false };
         let lista = if con_aparatos {
             vec![
                 Aparato { ajuste: Ajuste::Giro, ejes: vec![(EJE_X, 0.58), (0x1_0031, 0.35), (0x1_0032, 1.0), (0x1_0035, 0.9)], apretados: vec![5, 15], botones: 25, ..base("Logitech G29", Tipo::Volante) },
@@ -736,7 +834,7 @@ impl Control {
         } else {
             vec![]
         };
-        let prueba = (cfg!(debug_assertions) && std::env::var("LUCKY_PRUEBA").is_ok()).then(|| crate::prueba_volante::ejemplo(&lista[1]));
+        let prueba = (cfg!(debug_assertions) && std::env::var("LUCKY_PRUEBA").is_ok()).then(|| crate::prueba_volante::ejemplo(&lista[if std::env::var("LUCKY_PRUEBA").is_ok_and(|v| v == "fuerza") { 0 } else { 1 }]));
         Self { vista: Arc::new(Mutex::new(Vista { lista, prueba, buscado: true, ..Default::default() })), tx: channel().0 }
     }
 
@@ -760,8 +858,11 @@ fn buscar(api: &HidApi, viejos: &[Aparato]) -> Vec<Aparato> {
             }
             let (tipo, nombre) = reconocer(d.vendor_id(), d.product_id(), d.product_string().unwrap_or_default().trim());
             let ajuste = ajuste(d.vendor_id(), d.product_id());
-            let (giro, fuerza) = if ajuste == Ajuste::Hidpp { Hidpp::abrir(api, d.product_id()).map_or((None, None), |h| h.estado()) } else { (None, None) };
-            Aparato { clave: format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), ruta, nombre, tipo, ajuste, giro, fuerza, ejes: vec![], apretados: vec![], botones: 0, cerrado: false }
+            let mut a = Aparato { clave: format!("{:04x}:{:04x}", d.vendor_id(), d.product_id()), ruta, nombre, tipo, ajuste, giro: None, fuerza: None, fallo: None, formato: String::new(), ejes: vec![], apretados: vec![], botones: 0, cerrado: false };
+            if ajuste == Ajuste::Hidpp {
+                a.poner_estado(Hidpp::abrir(api, d.product_id()).and_then(|h| h.estado()));
+            }
+            a
         })
         .collect();
     r.sort_by(|a, b| (a.tipo, &a.nombre, &a.ruta).cmp(&(b.tipo, &b.nombre, &b.ruta)));
@@ -771,11 +872,15 @@ fn buscar(api: &HidApi, viejos: &[Aparato]) -> Vec<Aparato> {
 
 fn escribir(api: &HidApi, a: &mut Aparato, o: &Orden, ranuras: &mut Ranuras) -> Result<(), String> {
     let pid = u16::from_str_radix(&a.clave[5..], 16).unwrap_or(0);
+    if let Orden::Consultar(_) = o {
+        registrar(&format!("programas de Logitech abiertos: {}", programas_logitech()));
+    }
     let mudo = || "El volante no aceptó el cambio. Si tienes G HUB abierto, ciérralo y prueba otra vez".to_string();
     match (a.ajuste, o) {
         (Ajuste::Hidpp, _) => {
-            let h = Hidpp::abrir(api, pid).ok_or_else(mudo)?;
-            let bien = match o {
+            let con = |e: String| format!("El volante no aceptó el cambio: {e}. Si tienes G HUB o un juego abierto, ciérralo y prueba otra vez");
+            let h = Hidpp::abrir(api, pid).map_err(con)?;
+            let r = match o {
                 Orden::Giro(_, g) => h.giro(*g),
                 Orden::Fuerza(_, f) => h.fuerza(*f),
                 Orden::Centrado(_, n) => h.poner(&a.ruta, RESORTE, *n, ranuras),
@@ -786,10 +891,12 @@ fn escribir(api: &HidApi, a: &mut Aparato, o: &Orden, ranuras: &mut Ranuras) -> 
                     ranuras.retain(|k, _| k.0 != a.ruta);
                     h.soltar()
                 }
-                Orden::Activa(_) => false,
+                // Cuántos efectos admite; el resto se pregunta abajo.
+                Orden::Consultar(_) => h.pedir(h.indice, 0x01, &[]).map(drop),
+                Orden::Activa(_) => Ok(()),
             };
-            (a.giro, a.fuerza) = h.estado();
-            bien.then_some(()).ok_or_else(mudo)
+            a.poner_estado(h.estado());
+            r.map_err(con)
         }
         (Ajuste::Giro | Ajuste::Centrado, Orden::Centrado(..) | Orden::Probar(_) | Orden::Soltar(_)) | (Ajuste::Giro, Orden::Giro(..) | Orden::Amortiguacion(..) | Orden::Friccion(..)) => {
             let l = match o {
@@ -802,23 +909,32 @@ fn escribir(api: &HidApi, a: &mut Aparato, o: &Orden, ranuras: &mut Ranuras) -> 
                 _ => vec![],
             };
             let ruta = std::ffi::CString::new(a.ruta.as_str()).map_err(|_| mudo())?;
-            let d = api.open_path(&ruta).map_err(|_| mudo())?;
+            let d = api.open_path(&ruta).map_err(|e| {
+                registrar(&format!("no abre: {e}"));
+                mudo()
+            })?;
+            let mandar = |m: &[u8; 8]| {
+                let r = d.write(m);
+                registrar(&format!("> {}{}", hexa(&m[1..]), r.as_ref().err().map_or(String::new(), |e| format!(": {e}"))));
+                r
+            };
             if let Orden::Probar(_) = o {
                 let bien = [-TIRON, TIRON].into_iter().all(|n| {
-                    let bien = d.write(&orden_empuje(n)).is_ok();
+                    let bien = mandar(&orden_empuje(n)).is_ok();
                     std::thread::sleep(DURA_TIRON);
                     bien
                 });
                 // Estos no se detienen solos: si falla, se insiste.
-                let quieto = (0..5).any(|_| d.write(&orden_empuje(0)).is_ok() || { std::thread::sleep(Duration::from_millis(50)); false });
+                let quieto = (0..5).any(|_| mandar(&orden_empuje(0)).is_ok() || { std::thread::sleep(Duration::from_millis(50)); false });
                 return match (bien, quieto) {
                     (true, true) => Ok(()),
                     (_, true) => Err(mudo()),
                     _ => Err("El volante no respondió al detenerlo. Si sigue empujando, desconéctalo del USB".into()),
                 };
             }
-            l.iter().try_for_each(|m| d.write(m).map(drop)).map_err(|_| mudo())
+            l.iter().try_for_each(|m| mandar(m).map(drop)).map_err(|_| mudo())
         }
+        (_, Orden::Consultar(_)) => Ok(()),
         _ => Err("Este modelo no admite el cambio".into()),
     }
 }
@@ -882,6 +998,7 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
     let mut activa = false;
     let mut lectores: BTreeMap<String, Lector> = BTreeMap::new();
     let mut ranuras = Ranuras::new();
+    let mut intentos = BTreeMap::new();
     let mut proxima = Instant::now();
     loop {
         let espera = if activa { proxima.saturating_duration_since(Instant::now()) } else { Duration::from_secs(3600) };
@@ -898,10 +1015,17 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
                 let a = vista.lock().unwrap().lista.iter().find(|a| a.ruta == r).cloned();
                 if let Some(mut a) = a {
                     let e = escribir(&aparatos.api, &mut a, &o, &mut ranuras).err();
+                    if let Some(e) = &e {
+                        registrar(e);
+                    }
                     let mut v = vista.lock().unwrap();
-                    v.error = e;
+                    if matches!(o, Orden::Probar(_)) && let Some(p) = v.prueba.as_mut().filter(|p| p.ruta == a.ruta) {
+                        p.contesto(e.clone().map_or(Ok(()), Err), Instant::now());
+                    }
+                    // Una consulta que falla ya se cuenta en la página y en el informe.
+                    v.error = e.filter(|_| !matches!(o, Orden::Consultar(_)));
                     if let Some(x) = v.lista.iter_mut().find(|x| x.ruta == a.ruta) {
-                        (x.giro, x.fuerza) = (a.giro, a.fuerza);
+                        (x.giro, x.fuerza, x.fallo) = (a.giro, a.fuerza, a.fallo);
                     }
                     drop(v);
                     avisar();
@@ -925,6 +1049,22 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
             ranuras.retain(|k, _| l.iter().any(|a| a.ruta == k.0));
             cambio = vista.lock().unwrap().poner(l);
         }
+        // Recién conectado puede no contestar, y G HUB puede estar usándolo: se insiste unas veces.
+        let mudos: Vec<_> = vista.lock().unwrap().lista.iter().filter(|a| a.fallo.is_some()).cloned().collect();
+        intentos.retain(|r, _| mudos.iter().any(|a| a.ruta == *r));
+        for mut a in mudos {
+            let n = intentos.entry(a.ruta.clone()).or_insert(0u8);
+            if *n >= 5 {
+                continue;
+            }
+            *n += 1;
+            let pid = u16::from_str_radix(&a.clave[5..], 16).unwrap_or(0);
+            a.poner_estado(Hidpp::abrir(&aparatos.api, pid).and_then(|h| h.estado()));
+            if let Some(v) = vista.lock().unwrap().lista.iter_mut().find(|v| v.ruta == a.ruta) {
+                cambio |= v.fallo != a.fallo;
+                (v.giro, v.fuerza, v.fallo) = (a.giro, a.fuerza, a.fallo);
+            }
+        }
         // Los que faltan abrir: nuevos, reconectados o que otro programa tenía tomados.
         let faltan: Vec<_> = vista.lock().unwrap().lista.iter().filter(|a| !lectores.contains_key(&a.ruta)).cloned().collect();
         for mut a in faltan {
@@ -939,6 +1079,9 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
                 }
             }
             if let Some((d, f)) = x {
+                if let Some(v) = vista.lock().unwrap().lista.iter_mut().find(|v| v.ruta == a.ruta) {
+                    v.formato = f.texto();
+                }
                 lectores.insert(a.ruta.clone(), Lector::iniciar(d, f, a, vista.clone(), avisar.clone()));
             }
         }
@@ -1024,11 +1167,49 @@ mod pruebas {
         let mut a = Aprendiz::nuevo(&[(EJE_X, 0.5), (0x1_0031, 1.0)]);
         let t = Instant::now();
         let mut m = |v: f32, ms: u64| a.mirar(&[(EJE_X, 0.6), (0x1_0031, v)], t + Duration::from_millis(ms));
-        assert!([(0.4, 0), (0.02, 100), (0.9, 200), (0.95, 700), (0.93, 900), (0.98, 1300)].into_iter().all(|(v, ms)| m(v, ms).is_none()));
-        // Descansó entre 0,98 y 0,93: vale el más pisado, sin contar el 0,9 de cuando aún subía.
-        let r = m(0.97, 1500).unwrap();
-        assert_eq!((r.eje, r.suelto, r.fondo), (0x1_0031, 0.93, 0.02));
-        assert!(r.valor(0.02) == 1.0 && r.valor(1.0) == 0.0 && r.valor(0.93) == 0.0);
+        // Sube despacio: aunque ya esté cerca, no vale hasta que se queda quieto.
+        assert!([(0.4, 0), (0.02, 100), (0.86, 200), (0.87, 700), (0.9, 900), (0.95, 1300), (0.97, 1600)].into_iter().all(|(v, ms)| m(v, ms).is_none()));
+        let r = m(0.96, 2200).unwrap();
+        assert_eq!((r.eje, r.suelto, r.fondo), (0x1_0031, 0.95, 0.02));
+        assert!(r.valor(0.02) == 1.0 && r.valor(1.0) == 0.0 && r.valor(0.95) == 0.0);
+        // Uno que nunca se queda quieto termina igual, con su valor más pisado.
+        let mut a = Aprendiz::nuevo(&[(0x1_0031, 1.0)]);
+        a.mirar(&[(0x1_0031, 0.0)], t);
+        let r = (1..100).find_map(|i| a.mirar(&[(0x1_0031, if i % 2 == 0 { 1.0 } else { 0.92 })], t + Duration::from_millis(i * 100))).unwrap();
+        assert_eq!(r.suelto, 0.92);
+    }
+
+    #[test]
+    fn suelto_a_medio_pisar() {
+        // El acelerador de un G920 que quedó en -20 %.
+        let e = 0x1_0031;
+        let mut g = Aprendido::default();
+        g.pedales.insert(Pedal::Acelerador, Recorrido { eje: e, suelto: 0.832, fondo: 0.02 });
+        assert!(!g.corregir(&[(e, 0.5)]) && !g.corregir(&[(e, 0.9)]));
+        assert!(g.corregir(&[(e, 1.0)]) && !g.corregir(&[(e, 1.0)]));
+        assert_eq!(g.pedales[&Pedal::Acelerador].suelto, 1.0);
+        assert!(g.pedal(Pedal::Acelerador, &[(e, 0.88)]).unwrap() > 0.05);
+    }
+
+    #[test]
+    fn registro_corto() {
+        assert_eq!(hexa(&[0x11, 0xFF, 0, 1, 0x81, 0x23, 0, 0, 0]), "11 FF 00 01 81 23");
+        assert_eq!((hexa(&[0; 9]), hexa(&[])), ("00 00 00 00".into(), String::new()));
+        (0..200).for_each(|i| registrar(&i.to_string()));
+        assert!(registro().len() <= 80);
+        println!("{}", programas_logitech());
+    }
+
+    #[test]
+    fn respuestas_del_volante() {
+        let mut b = [0u8; 64];
+        b[..6].copy_from_slice(&[0x12, 0xFF, 9, 0x51, 0x03, 0x84]);
+        assert_eq!(respuesta(&b, 9, 0x51).unwrap().unwrap()[..2], [3, 0x84]);
+        assert!(respuesta(&b, 9, 0x71).is_none() && respuesta(&[], 9, 0x51).is_none());
+        b[0] = 0x11;
+        assert!(respuesta(&b[..20], 9, 0x51).unwrap().is_ok());
+        b[..6].copy_from_slice(&[0x11, 0xFF, 0xFF, 9, 0x51, 8]);
+        assert_eq!(respuesta(&b[..20], 9, 0x51), Some(Err(OCUPADO)));
     }
 
     #[test]
@@ -1066,7 +1247,7 @@ mod pruebas {
         for d in l {
             let f = Formato::leer(&d.path().to_string_lossy()).expect("sin formato");
             let id = informe(&f);
-            let mut a = Aparato { ruta: String::new(), clave: String::new(), nombre: String::new(), tipo: Tipo::Otro, ajuste: Ajuste::No, giro: None, fuerza: None, ejes: vec![], apretados: vec![], botones: 0, cerrado: false };
+            let mut a = Aparato { ruta: String::new(), clave: String::new(), nombre: String::new(), tipo: Tipo::Otro, ajuste: Ajuste::No, giro: None, fuerza: None, fallo: None, formato: String::new(), ejes: vec![], apretados: vec![], botones: 0, cerrado: false };
             let mut m = vec![0; f.largo];
             m[0] = id;
             // Se arma un mensaje con los botones 1 y 3, y se lo vuelve a leer.
