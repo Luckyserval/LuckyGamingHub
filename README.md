@@ -14,7 +14,7 @@ Necesita Windows 10 u 11 de 64 bits.
 ## Qué hace
 
 - **Cámara:** imagen, color, video y perfiles de webcams USB: Razer, Logitech, Redragon y otras marcas.
-- **Auriculares:** ecualizador, micrófono y mezcla de los ASTRO A50 de 4.ª generación. También reconoce los de otras marcas de juego y comunes, como HyperX, Corsair, JBL, Genius o Noga.
+- **Auriculares:** ecualizador, micrófono y mezcla de los ASTRO A50 de 4.ª generación. También reconoce los de otras marcas de juego y comunes, como HyperX, Corsair, JBL, HECATE, Genius o Noga, y silencia tu propia voz en los que la reproducen y dejan controlarlo desde Windows.
 - **Mouse:** Logitech y Razer, con batería, DPI y botones según el modelo. De las demás marcas (Genius, HP, Dell, Trust y más), los botones.
 - **Teclado:** cambio de teclas, macros, prueba de velocidad y mapa de calor con cualquier marca.
 - **Volantes:** giro, pedales y cambios en vivo.

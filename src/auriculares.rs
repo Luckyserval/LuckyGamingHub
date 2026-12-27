@@ -270,7 +270,7 @@ const PISTAS: &[(&str, &[&str])] = &[
     ("Philips", &["philips"]),
     ("Panasonic", &["panasonic"]),
     ("Skullcandy", &["skullcandy"]),
-    ("Edifier", &["edifier"]),
+    ("Edifier", &["edifier", "hecate"]),
     ("Soundcore", &["soundcore", "anker"]),
     ("Marshall", &["marshall"]),
     ("Jabra", &["jabra"]),
@@ -486,6 +486,13 @@ mod pruebas {
         assert_eq!(r, ["JBL TUNE510BT", "JBL Quantum 100", "HyperX Cloud II", "Auriculares genéricos (USB PnP Sound Device)", "XYZ-77", "SteelSeries Arctis 7", "NOGA NG-918"]);
         assert!(es_de(r[3], "Micrófono (USB PnP Sound Device)") && es_de(r[4], "Micrófono (2- XYZ-77)") && !es_de(r[4], "Micrófono (Realtek(R) Audio)"));
         assert!(es_de(r[5], "Micrófono (Arctis 7 Chat)"));
+    }
+
+    #[test]
+    fn hecate() {
+        let r = juntar(&[], ["Auriculares (3- HECATE G1 GAMING HEADSET)".to_string()].into_iter());
+        assert_eq!(r[0].nombre, "Edifier HECATE G1 GAMING HEADSET");
+        assert!(es_de(&r[0].nombre, "Micrófono (3- HECATE G1 GAMING HEADSET)"));
     }
 
     #[test]

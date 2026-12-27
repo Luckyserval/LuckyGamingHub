@@ -881,6 +881,10 @@ impl App {
             let (lista, niveles): (Vec<_>, Vec<_>) = v.lista.iter().enumerate().filter(|(_, d)| suyos(d)).map(|(i, d)| (d.clone(), v.niveles.get(i).copied().unwrap_or(0.0))).unzip();
             (lista, niveles, v.probando.clone(), v.error.clone())
         };
+        // Desarrollo: `LUCKY_RETORNO` muestra el control aunque ningún aparato lo tenga.
+        if cfg!(debug_assertions) && self.simulado && std::env::var("LUCKY_RETORNO").is_ok() {
+            lista.iter_mut().filter(|d| d.salida).for_each(|d| d.retorno = Some(crate::retorno::Retorno { silencio: Some(false), volumen: Some(0.7) }));
+        }
         let mut ordenes = Vec::new();
         ui.horizontal(|ui| {
             ui.label(RichText::new(solo.as_deref().unwrap_or("Sonido de Windows")).size(20.0).strong());
@@ -902,6 +906,9 @@ impl App {
             let orden = if solo.is_some() { &mut aparte } else { &mut self.cfg.orden_audio };
             if lista_audio(ui, &mut lista, &niveles, probando.as_deref(), orden, &mut ordenes) && solo.is_none() {
                 self.guardar_cfg();
+            }
+            if solo.is_some() && !lista.is_empty() && lista.iter().all(|d| d.retorno.is_none()) {
+                suave(ui, "Estos auriculares no le ofrecen a Windows un control para tu propia voz. Si te escuchas, revisa que «Escuchar» esté desmarcado en el micrófono.");
             }
         });
         // El modo simulado es para mirar la interfaz: no cambia nada de Windows.
@@ -1333,6 +1340,24 @@ fn dispositivo(ui: &mut Ui, d: &mut audio::Dispositivo, nivel: f32, probando: bo
                 }
             });
         });
+        if let Some(x) = &mut d.retorno {
+            ui.horizontal(|ui| {
+                ui.label("Tu voz en los auriculares").on_hover_text("El micrófono que los propios auriculares reproducen para ti. Los demás te siguen escuchando igual");
+                if let Some(s) = &mut x.silencio
+                    && ui.checkbox(s, "Silenciar").changed()
+                {
+                    ordenes.push(OS::SilenciarRetorno(d.id.clone(), *s));
+                }
+                if let Some(v) = &mut x.volumen {
+                    ui.spacing_mut().slider_width = 160.0;
+                    let mut t = (*v * 100.0).round();
+                    if ui.add_enabled(x.silencio != Some(true), Slider::new(&mut t, 0.0..=100.0).step_by(1.0).fixed_decimals(0).suffix(" %")).changed() {
+                        *v = t / 100.0;
+                        ordenes.push(OS::Retorno(d.id.clone(), *v));
+                    }
+                }
+            });
+        }
         // Medidor en escala de decibelios (-60 a 0), que es como se percibe el volumen.
         let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 5.0), Sense::hover());
         ui.painter().rect_filled(r, 2, tema().fondo);

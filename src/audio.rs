@@ -13,6 +13,7 @@ use windows::Win32::System::Com::{
 use windows::core::{PWSTR, Result as WR};
 
 use crate::politica::{self, Politica, Valor};
+use crate::retorno::{Controles, Retorno};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Dispositivo {
@@ -27,6 +28,8 @@ pub struct Dispositivo {
     pub predeterminado: bool,
     pub llamadas: bool,
     pub canales: String,
+    /// Micrófono que el propio aparato mezcla en esta salida.
+    pub retorno: Option<Retorno>,
     pub avanzado: Avanzado,
 }
 
@@ -63,6 +66,8 @@ pub enum Orden {
     Volumen(String, f32),
     Silencio(String, bool),
     Balance(String, f32),
+    Retorno(String, f32),
+    SilenciarRetorno(String, bool),
     Predeterminado(String),
     Llamadas(String),
     Opcion(String, Opcion),
@@ -89,6 +94,7 @@ struct Abierto {
     vol: IAudioEndpointVolume,
     medidor: IAudioMeterInformation,
     agc: Option<IAudioAutoGainControl>,
+    retorno: Option<Controles>,
 }
 
 unsafe fn tomar(p: PWSTR) -> String {
@@ -206,16 +212,19 @@ fn enumerar(en: &IMMDeviceEnumerator, pol: &Politica, previos: Vec<Abierto>) -> 
                                 predeterminado: false,
                                 llamadas: false,
                                 canales: canales(&dev).unwrap_or_default(),
+                                retorno: None,
                                 avanzado: Avanzado { formatos, ..Default::default() },
                             },
                             vol: dev.Activate(CLSCTX_ALL, None)?,
                             medidor: dev.Activate(CLSCTX_ALL, None)?,
                             agc: if salida { None } else { politica::buscar_agc(&dev) },
+                            retorno: if salida { Controles::buscar(&dev) } else { None },
                             dev,
                         }
                     },
                 };
                 (a.info.volumen, a.info.silencio, a.info.balance) = leer_volumen(&a.vol, salida)?;
+                a.info.retorno = a.retorno.as_ref().map(|r| r.leer());
                 a.info.predeterminado = a.info.id == general;
                 a.info.llamadas = a.info.id == llamadas;
                 leer_avanzado(pol, &mut a);
@@ -344,7 +353,7 @@ fn hilo(vista: &Mutex<Vista>, rx: Receiver<Orden>, avisar: impl Fn()) -> WR<()> 
         for (i, o) in cola.iter().enumerate() {
             // Al arrastrar llegan muchas órdenes iguales seguidas: vale la última.
             let repetida = match (o, cola.get(i + 1)) {
-                (Orden::Volumen(a, _), Some(Orden::Volumen(b, _))) | (Orden::Balance(a, _), Some(Orden::Balance(b, _))) => a == b,
+                (Orden::Volumen(a, _), Some(Orden::Volumen(b, _))) | (Orden::Balance(a, _), Some(Orden::Balance(b, _))) | (Orden::Retorno(a, _), Some(Orden::Retorno(b, _))) => a == b,
                 _ => false,
             };
             if repetida {
@@ -364,6 +373,8 @@ fn hilo(vista: &Mutex<Vista>, rx: Receiver<Orden>, avisar: impl Fn()) -> WR<()> 
                         v.SetChannelVolumeLevelScalar(0, i, nada)?;
                         v.SetChannelVolumeLevelScalar(1, d, nada)
                     },
+                    Orden::Retorno(id, v) => buscar(id)?.retorno.as_ref().map_or(Ok(()), |r| r.poner(*v)),
+                    Orden::SilenciarRetorno(id, s) => buscar(id)?.retorno.as_ref().map_or(Ok(()), |r| r.silenciar(*s)),
                     Orden::Predeterminado(id) => pol.predeterminado(id, &[eConsole, eMultimedia]),
                     Orden::Llamadas(id) => pol.predeterminado(id, &[eCommunications]),
                     Orden::Opcion(id, o) => poner_opcion(&pol, buscar(id)?, o),
