@@ -10,8 +10,9 @@ use windows::Win32::Networking::WinHttp::*;
 use windows::Win32::Security::Cryptography::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
+/// El repositorio conserva el nombre anterior de la app: las versiones hasta la 1.1.1 no aceptan otro.
 const REPO: &str = "Luckyserval/LuckyGamingHub";
-const ARCHIVO: &str = "LuckyGamingHub.exe";
+const ARCHIVO: &str = "LuckyHub.exe";
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Límite de lo que se baja.
 const MAXIMO: usize = 80 << 20;

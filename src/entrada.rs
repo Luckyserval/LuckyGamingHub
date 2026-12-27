@@ -1,43 +1,38 @@
-//! Animación al abrir: el serval cruza el centro caminando y las letras salen del suelo a su paso.
+//! Animación al abrir: un trébol se abre hoja por hoja, da una vuelta y descubre el nombre.
 //!
-//! Los cuadros los dibuja `assets/hacer-serval.py`: 48 pasos de una caminata felina.
+//! La hoja la dibuja `assets/hacer-hoja.py`; las letras, `assets/hacer-serval.py`.
 
 use crate::tema::textura;
 use eframe::egui::*;
 
-/// Cuadros de la caminata, en dos hojas de cuatro por fila.
-const PASOS: usize = 48;
-/// Lo que avanza en un ciclo: con esto las patas no resbalan.
-const ZANCADA: f32 = 165.0;
-/// Unidades por segundo.
-const PASO: f32 = 225.0;
-/// Desde el centro del serval hasta pasar la punta de la cola.
-const COLA: f32 = 92.0;
-/// Lo que sobresale de su centro hacia cada lado.
-const MEDIO: f32 = 130.0;
-/// Lo que tarda en salir cada letra, la pausa con el nombre completo y la salida.
-const LETRA: f32 = 0.5;
-const PAUSA: f32 = 0.7;
+/// Cada cuánto brota una hoja y lo que tarda en abrirse, en segundos.
+const TURNO: f32 = 0.13;
+const HOJA: f32 = 0.32;
+/// Comienzo y duración de la vuelta y de la salida del nombre.
+const VUELTA: (f32, f32) = (0.55, 1.0);
+const DESCUBRE: (f32, f32) = (0.85, 0.65);
+/// Comienzo y duración de la despedida, tras una pausa con todo a la vista.
+const FIN: f32 = 2.3;
 const SALIDA: f32 = 0.35;
 
 /// Ancho del nombre: entra completo en la ventana más chica, que mide 720.
-const NOMBRE: f32 = 640.0;
+const NOMBRE: f32 = 440.0;
+/// Medida de la hoja, que nace en el medio de su borde de abajo.
+const TAMANO: Vec2 = vec2(94.0, 88.4);
 
 const FONDO: Color32 = Color32::from_rgb(0x15, 0x1E, 0x14);
-const VERDE: Color32 = Color32::from_rgb(0x9B, 0xE0, 0x3A);
 
 pub struct Entrada {
-    camina: [TextureHandle; 2],
+    hoja: TextureHandle,
     letras: TextureHandle,
     inicio: Option<f64>,
     /// Momento detenido, para revisar un cuadro.
     fijo: Option<f32>,
 }
 
-/// Comienzo y final de cada letra, de 0 a 1.
-fn renglon() -> Vec<[f32; 2]> {
-    let l: Vec<f32> = include_str!("../assets/serval/letras.txt").split_whitespace().map(|n| n.parse::<f32>().expect("medida válida") / 1000.0).collect();
-    l.chunks_exact(2).map(|c| [c[0], c[1]]).collect()
+/// Avance de 0 a 1 de un tramo que empieza y dura eso.
+fn tramo(t: f32, (desde, dura): (f32, f32)) -> f32 {
+    ((t - desde) / dura).clamp(0.0, 1.0)
 }
 
 fn suave(t: f32) -> f32 {
@@ -45,26 +40,16 @@ fn suave(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// Sube un poco de más y se asienta.
+/// Crece un poco de más y se asienta.
 fn brote(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0) - 1.0;
     1.0 + 2.4 * t * t * t + 1.4 * t * t
 }
 
-/// Centro del serval, medido desde el centro de una ventana de ese ancho.
-fn lugar(t: f32, ancho: f32) -> f32 {
-    -ancho / 2.0 - MEDIO + PASO * t
-}
-
-/// Momento en que ya salió por el otro lado.
-fn cruza(ancho: f32) -> f32 {
-    (ancho + 2.0 * MEDIO) / PASO
-}
-
 impl Entrada {
     pub fn nueva(ctx: &Context, fijo: Option<f32>) -> Self {
         Self {
-            camina: [textura(ctx, "camina", include_bytes!("../assets/serval/camina.png")), textura(ctx, "camina2", include_bytes!("../assets/serval/camina2.png"))],
+            hoja: textura(ctx, "hoja", include_bytes!("../assets/lucky/hoja.png")),
             letras: textura(ctx, "letras", include_bytes!("../assets/serval/letras.png")),
             inicio: None,
             fijo,
@@ -78,9 +63,8 @@ impl Entrada {
         let t = self.fijo.unwrap_or_else(|| (ahora - *self.inicio.get_or_insert(ahora)) as f32);
         let caja = ctx.content_rect();
         let e = (caja.width() / 720.0).min(caja.height() / 400.0).max(0.4);
-        let fin = cruza(caja.width() / e) + PAUSA;
         let saltar = self.fijo.is_none() && ctx.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, Event::Key { pressed: true, .. })));
-        if t >= fin + SALIDA || saltar {
+        if t >= FIN + SALIDA || saltar {
             return false;
         }
         ctx.request_repaint();
@@ -88,7 +72,7 @@ impl Entrada {
             // Lo de abajo no recibe clics mientras dura.
             ui.allocate_rect(caja, Sense::click_and_drag());
             let mut p = ui.painter().with_clip_rect(caja);
-            p.multiply_opacity(1.0 - suave((t - fin) / SALIDA));
+            p.multiply_opacity(1.0 - suave((t - FIN) / SALIDA));
             self.dibujar(&p, caja, e, t);
         });
         true
@@ -96,49 +80,22 @@ impl Entrada {
 
     fn dibujar(&self, p: &Painter, caja: Rect, e: f32, t: f32) {
         p.rect_filled(caja, 0, FONDO);
-        let ancho = caja.width() / e;
-        // El nombre queda en el centro; el serval pisa apenas por debajo.
-        let piso = caja.center() + vec2(0.0, 62.0) * e;
-        let x = lugar(t, ancho);
+        // El nombre se descubre desde el medio hacia los lados.
+        let medida = self.letras.resolution_vec2();
+        let r = Rect::from_center_size(caja.center() + vec2(0.0, 100.0) * e, vec2(NOMBRE, NOMBRE * medida.y / medida.x) * e);
+        let k = 1.0 - (1.0 - tramo(t, DESCUBRE)).powi(2);
+        let visto = Rect::from_center_size(r.center(), vec2(r.width() * k, r.height()));
+        let todo = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        p.with_clip_rect(caja.intersect(visto)).image(self.letras.id(), r, todo, Color32::WHITE);
 
-        let (largo, letras) = (NOMBRE, renglon());
-        let alto = largo * self.letras.resolution_vec2().y / self.letras.resolution_vec2().x;
-        let base = piso + vec2(-largo / 2.0, -10.0 - alto) * e;
-        // Las letras salen del suelo: nada se ve por debajo de esta línea.
-        let suelo = p.with_clip_rect(caja.intersect(Rect::everything_above(piso.y - 4.0 * e)));
-        for (i, [a, b]) in letras.into_iter().enumerate() {
-            let medio = (a + b) / 2.0 * largo - largo / 2.0;
-            // Sale cuando la punta de la cola ya la dejó atrás.
-            let nace = (medio + COLA + ancho / 2.0 + MEDIO) / PASO;
-            let k = (t - nace) / LETRA;
-            if k <= 0.0 {
-                continue;
-            }
-            let baja = (1.0 - brote(k)) * (alto + 6.0);
-            let r = Rect::from_min_max(base + vec2(a * largo, baja) * e, base + vec2(b * largo, alto + baja) * e);
-            suelo.image(self.letras.id(), r, Rect::from_min_max(pos2(a, 0.0), pos2(b, 1.0)), Color32::WHITE);
-            // Hojitas que levanta al brotar.
-            let v = (t - nace) / 0.6;
-            if v < 1.0 {
-                for h in 0..5 {
-                    let g = (i * 5 + h) as f32 * 2.4;
-                    let c = piso + vec2(medio + g.sin() * (10.0 + 24.0 * v), -8.0 - (24.0 + 10.0 * g.cos()) * (4.0 * v * (1.0 - v))) * e;
-                    p.circle_filled(c, (1.4 + 0.5 * (h % 3) as f32) * e * (1.0 - v), VERDE.gamma_multiply(0.9));
-                }
-            }
-        }
-
-        if x < ancho / 2.0 + MEDIO {
-            let centro = piso + vec2(x, 0.0) * e;
-            for (r, a) in [(1.0, 45), (0.82, 45)] {
-                p.add(epaint::EllipseShape::filled(centro + vec2(2.0, -0.5) * e, vec2(74.0, 5.0) * e * r, Color32::from_black_alpha(a)));
-            }
-            let i = ((x / ZANCADA).rem_euclid(1.0) * PASOS as f32) as usize % PASOS;
-            let (hoja, i) = (&self.camina[i / 24], i % 24);
-            let celda = vec2(0.25, 1.0 / 6.0);
-            let uv = Rect::from_min_size(pos2((i % 4) as f32 * celda.x, (i / 4) as f32 * celda.y), celda);
-            // El origen de cada cuadro está 8 a la izquierda del medio y 8 sobre el borde.
-            p.image(hoja.id(), Rect::from_min_size(centro + vec2(-142.0, -212.0) * e, vec2(300.0, 220.0) * e), uv, Color32::WHITE);
+        let centro = caja.center() - vec2(0.0, 55.0) * e;
+        let giro = -20.0 + 380.0 * suave(tramo(t, VUELTA));
+        for i in 0..4 {
+            let m = TAMANO * e * brote(tramo(t, (i as f32 * TURNO, HOJA)));
+            let mut hoja = Mesh::with_texture(self.hoja.id());
+            hoja.add_rect_with_uv(Rect::from_min_size(centro - vec2(m.x / 2.0, m.y), m), todo, Color32::WHITE);
+            hoja.rotate(emath::Rot2::from_angle((45.0 + 90.0 * i as f32 + giro).to_radians()), centro);
+            p.add(hoja);
         }
     }
 }
@@ -148,29 +105,19 @@ mod pruebas {
     use super::*;
 
     #[test]
-    fn cruza_y_deja_todas_las_letras() {
-        let (largo, letras) = (NOMBRE, renglon());
-        assert_eq!(letras.len(), "LuckyGamingHub".len());
-        assert!(letras.windows(2).all(|l| l[0][0] < l[0][1] && l[0][1] <= l[1][0]));
-        for ancho in [720.0, 1000.0, 1700.0] {
-            assert!(largo < ancho - 40.0);
-            assert_eq!(lugar(0.0, ancho), -ancho / 2.0 - MEDIO);
-            assert!((lugar(cruza(ancho), ancho) - ancho / 2.0 - MEDIO).abs() < 0.01);
-            // La última termina de salir antes de que empiece la salida.
-            let ultima = (largo / 2.0 + COLA + ancho / 2.0 + MEDIO) / PASO + LETRA;
-            assert!(ultima < cruza(ancho) + PAUSA);
+    fn termina_antes_de_la_salida() {
+        for (desde, dura) in [(3.0 * TURNO, HOJA), VUELTA, DESCUBRE] {
+            assert!(desde + dura < FIN);
+            assert_eq!((tramo(desde, (desde, dura)), tramo(FIN, (desde, dura))), (0.0, 1.0));
         }
         assert!(brote(0.0).abs() < 1e-6 && (brote(1.0) - 1.0).abs() < 1e-6);
     }
 
     #[test]
-    fn cuadros_dentro_del_limite() {
-        for png in [&include_bytes!("../assets/serval/camina.png")[..], include_bytes!("../assets/serval/camina2.png")] {
-            let i = eframe::icon_data::from_png_bytes(png).unwrap();
+    fn dibujos_dentro_del_limite() {
+        for png in [&include_bytes!("../assets/lucky/hoja.png")[..], include_bytes!("../assets/serval/letras.png")] {
             // Las placas de video aceptan texturas de hasta 2048.
-            assert_eq!((i.width, i.height), (1860, 2046));
+            assert!(eframe::icon_data::from_png_bytes(png).unwrap().width <= 2048);
         }
-        let i = eframe::icon_data::from_png_bytes(include_bytes!("../assets/serval/letras.png")).unwrap();
-        assert!(i.width <= 2048);
     }
 }

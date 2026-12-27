@@ -12,9 +12,11 @@ mod entrada;
 mod energia;
 mod eq;
 mod fondo;
+mod marcas;
 mod politica;
 mod raton;
 mod razer;
+mod tabletas;
 mod tema;
 mod teclas;
 mod ui;
@@ -50,12 +52,13 @@ fn main() {
         }
         _ => {}
     }
-    tema::elegir(config::Config::leer().tema.as_deref());
+    let c = config::Config::leer();
+    tema::elegir(c.tema.as_deref(), &c.personal);
     let opciones = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(tema::NOMBRE)
             .with_icon(tema::icono())
-            .with_inner_size([1120.0, 720.0])
+            .with_inner_size([1120.0, if cfg!(debug_assertions) && std::env::var("LUCKY_FOTO").is_ok() { 1000.0 } else { 720.0 }])
             .with_min_inner_size([900.0, 600.0]),
         ..Default::default()
     };

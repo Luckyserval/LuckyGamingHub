@@ -2,7 +2,7 @@
 //! El aviso con nombre existe solo mientras ese proceso vive: así se lo encuentra y se lo termina.
 
 use crate::config::Config;
-use crate::{raton, teclas};
+use crate::{raton, tabletas, teclas};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
 use windows::Win32::System::Threading::*;
@@ -20,7 +20,12 @@ pub fn quedarse(c: &Config) {
         let ajustes = if c.teclado.en_fondo() { c.teclado.clone() } else { teclas::Ajustes { macros: c.teclado.macros.clone(), ..Default::default() } };
         let mut t = teclas::Control::iniciar(&ajustes, || {});
         let mut r = c.raton_en_fondo().then(|| raton::Control::iniciar(c.raton.clone(), || {}));
+        let maneja = c.tabletas.values().any(|t| t.maneja);
+        let mut d = maneja.then(|| tabletas::Control::iniciar(c.tabletas.clone(), || {}));
         WaitForSingleObject(h, INFINITE);
+        if let Some(d) = &mut d {
+            d.cerrar();
+        }
         // La ventana toma el mando: los botones quedan como están.
         if let Some(r) = &mut r {
             r.cerrar(false);

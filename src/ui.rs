@@ -7,13 +7,15 @@ use crate::config::{self, Config};
 use crate::energia::{self, AJUSTES, CPU_MAX, CPU_MIN, Energia};
 use crate::eq;
 use crate::tema::*;
-use crate::{auriculares, raton, razer, teclas, volantes};
+use crate::{auriculares, raton, razer, tabletas, teclas, volantes};
 use eframe::egui::*;
 
 #[path = "ui_teclado.rs"]
 mod teclado;
 #[path = "ui_config.rs"]
 mod ui_config;
+#[path = "ui_tabletas.rs"]
+mod ui_tabletas;
 #[path = "ui_volantes.rs"]
 mod ui_volantes;
 
@@ -31,6 +33,7 @@ pub enum Pagina {
     Sonido,
     Estado,
     Volantes,
+    Tabletas,
     Audio,
     Configuracion,
 }
@@ -42,7 +45,7 @@ pub struct App {
     entrada: Option<crate::entrada::Entrada>,
     actualizar: Actualizar,
     /// Dibujos chicos de los temas, para elegirlos.
-    muestras: Vec<(&'static Tema, TextureHandle)>,
+    muestras: Vec<(&'static Tema, Option<TextureHandle>)>,
     pagina: Pagina,
     cam: camara::Control,
     a50: a50::Control,
@@ -56,6 +59,11 @@ pub struct App {
     motor: teclas::Control,
     volantes: volantes::Control,
     vol: ui_volantes::Pagina,
+    tabletas: tabletas::Control,
+    tab: ui_tabletas::Pagina,
+    tabletas_activas: bool,
+    /// Falta guardar algo que se está arrastrando.
+    pendiente: bool,
     con_foco: bool,
     volantes_activos: bool,
     tec: teclado::Pagina,
@@ -80,9 +88,10 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, simulado: bool) -> Self {
+        teclas::soltar_crudo();
         let mut cfg = Config::leer();
         if simulado && let Some(t) = std::env::args().nth(3) {
-            crate::tema::elegir(Some(&t));
+            crate::tema::elegir(Some(&t), &cfg.personal);
         }
         estilo(&cc.egui_ctx);
         let avisar = || {
@@ -110,6 +119,7 @@ impl App {
         // En las pruebas: `--simular-a50 entrada <tema> <segundos>`.
         let fijo = if simulado { std::env::args().nth(4).and_then(|t| t.parse().ok()) } else { None };
         let entrada = (if simulado { cual.as_deref() == Some("entrada") } else { !cfg.sin_entrada }).then(|| crate::entrada::Entrada::nueva(&cc.egui_ctx, fijo));
+        let arte = Arte::cargar(&cc.egui_ctx, &cfg.personal);
         Self {
             entrada,
             actualizar,
@@ -129,7 +139,8 @@ impl App {
                 Some("estado") => Pagina::Estado,
                 Some("sonido") => Pagina::Sonido,
                 Some("volantes") => Pagina::Volantes,
-                Some("configuracion") => Pagina::Configuracion,
+                Some("tabletas") => Pagina::Tabletas,
+                Some("configuracion" | "colores") => Pagina::Configuracion,
                 Some("mezcla") => Pagina::Mezcla,
                 Some("base" | "conectar") => Pagina::Base,
                 _ => Pagina::Camara,
@@ -144,6 +155,10 @@ impl App {
             motor,
             volantes: if simulado { volantes::Control::simulado(cual.as_deref() == Some("volantes")) } else { volantes::Control::iniciar(avisar()) },
             vol: Default::default(),
+            tabletas: if simulado { tabletas::Control::simulado(cual.as_deref() == Some("tabletas")) } else { tabletas::Control::iniciar(cfg.tabletas.clone(), avisar()) },
+            tab: Default::default(),
+            tabletas_activas: false,
+            pendiente: false,
             con_foco: true,
             volantes_activos: false,
             tec: teclado::Pagina::nueva(cual.as_deref()),
@@ -155,7 +170,7 @@ impl App {
             simulado,
             cfg,
             inicio: config::inicia_con_windows(),
-            arte: Arte::cargar(&cc.egui_ctx),
+            arte,
             textura: None,
             quiere_ver: false,
             modelo: String::new(),
@@ -996,13 +1011,32 @@ impl App {
     }
 }
 
+/// Desarrollo: con `LUCKY_FOTO=ruta` guarda la ventana ya asentada (RGBA sin comprimir, con ancho y alto en el nombre) y sale.
+#[cfg(debug_assertions)]
+fn foto(ctx: &Context) {
+    let Ok(ruta) = std::env::var("LUCKY_FOTO") else { return };
+    if ctx.cumulative_frame_nr() == 12 {
+        ctx.request_screenshot(move |i| {
+            let [w, h] = i.resolution();
+            let _ = std::fs::write(format!("{ruta}.{w}x{h}"), i.as_raw());
+            std::process::exit(0);
+        });
+    }
+    ctx.request_repaint();
+}
+
 impl eframe::App for App {
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         if self.simulado {
             return;
         }
+        if self.pendiente {
+            self.guardar_cfg();
+        }
         let fondo = self.cfg.en_fondo();
         self.raton.cerrar(!self.cfg.raton_en_fondo());
+        // Antes que las teclas: al soltar la tableta se sueltan también sus botones.
+        self.tabletas.cerrar();
         self.motor.cerrar();
         // Si se reinicia, el programa nuevo toma el mando enseguida.
         if fondo && !REINICIAR.load(std::sync::atomic::Ordering::SeqCst) {
@@ -1015,6 +1049,15 @@ impl eframe::App for App {
         if ver != self.volantes_activos {
             self.volantes_activos = ver;
             self.volantes.enviar(volantes::Orden::Activa(ver));
+        }
+        let ver = self.pagina == Pagina::Tabletas && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if ver != self.tabletas_activas {
+            self.tabletas_activas = ver;
+            self.tabletas.activa(ver);
+        }
+        if self.pendiente && !ctx.input(|i| i.pointer.any_down()) {
+            self.pendiente = false;
+            self.guardar_cfg();
         }
         // Minimizada o en otra página, no se consulta ni se mide el audio.
         let visible = matches!(self.pagina, Pagina::Audio | Pagina::Auriculares | Pagina::Sonido) && !ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -1034,6 +1077,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        #[cfg(debug_assertions)]
+        foto(ui.ctx());
         if self.entrada.as_mut().is_some_and(|e| !e.mostrar(ui.ctx())) {
             self.entrada = None;
         }
@@ -1094,6 +1139,7 @@ impl eframe::App for App {
                 ir(ui, Pagina::Raton, "Mouse");
                 ir(ui, Pagina::Teclado, "Teclado");
                 ir(ui, Pagina::Volantes, "Volantes");
+                ir(ui, Pagina::Tabletas, "Tabletas gráficas");
                 ir(ui, Pagina::Audio, "Sonido de Windows");
                 ir(ui, Pagina::Configuracion, "Configuración");
             });
@@ -1122,6 +1168,7 @@ impl eframe::App for App {
         self.con_foco = foco;
         if antes != self.pagina {
             self.dejar_volantes();
+            self.dejar_tabletas();
         }
         CentralPanel::default().frame(Frame::new().inner_margin(18)).show(ui, |ui| {
             if let Some(t) = self.aviso.clone() {
@@ -1179,6 +1226,7 @@ impl eframe::App for App {
                     Pagina::Teclado => self.teclado(ui),
                     Pagina::Auriculares => self.conectados(ui),
                     Pagina::Volantes => self.volantes(ui),
+                    Pagina::Tabletas => self.tabletas(ui),
                     Pagina::Configuracion => self.configuracion(ui),
                     _ => self.auriculares(ui),
                 }
@@ -1678,6 +1726,16 @@ fn estilo(ctx: &Context) {
         s.spacing.item_spacing = vec2(8.0, 7.0);
         s.spacing.button_padding = vec2(11.0, 5.0);
         let v = &mut s.visuals;
+        // Todo sale del tema: con uno claro, los campos y las marcas también tienen que verse.
+        let aclarar = |k: f32| tema().boton.lerp_to_gamma(tema().texto, k);
+        for (w, k) in [(&mut v.widgets.inactive, 0.0), (&mut v.widgets.hovered, 0.1), (&mut v.widgets.active, 0.18), (&mut v.widgets.open, 0.05)] {
+            (w.bg_fill, w.weak_bg_fill) = (aclarar(k), aclarar(k));
+            w.fg_stroke.color = tema().texto;
+        }
+        if tema().clave == PERSONAL {
+            v.extreme_bg_color = tema().fondo.lerp_to_gamma(tema().texto, 0.12);
+            v.window_stroke.color = tema().borde;
+        }
         v.panel_fill = tema().fondo;
         v.window_fill = tema().panel;
         v.override_text_color = Some(tema().texto);

@@ -10,3 +10,6 @@
 /assets/lucky/cara.png
 /assets/lucky/dado.png
 __pycache__/
+# Tema de uso propio: no se publica.
+/assets/quiver/
+/temas/

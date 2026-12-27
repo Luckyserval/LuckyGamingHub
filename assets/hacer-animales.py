@@ -187,7 +187,7 @@ def render(tema,n,w,h,svg,e=2):
 def nombre():
     """El nombre, igual en todos los temas: el dado con Lucky adentro, las letras y tréboles."""
     import base64; w='data:image/png;base64,'+base64.b64encode(open(A+'lucky/dado.png','rb').read()).decode()
-    render('lucky','titulo',172,112,treboles([(10,12,.36,-14,4),(84,12,.26,16,4),(162,98,.36,12,4)],tallo=False)+'<g font-family="Segoe UI Black,Segoe UI" font-weight="900" paint-order="stroke" stroke="#17301a" stroke-width="3" stroke-linejoin="round"><text x="3" y="57" font-size="40" textLength="98" lengthAdjust="spacingAndGlyphs" fill="#9be03a">Lucky</text><text x="3" y="95" font-size="30" textLength="150" lengthAdjust="spacingAndGlyphs" fill="#fdb67c">GamingHub</text></g>'+f'<image href="{w}" x="101" y="0" width="70" height="73"/>',3)
+    render('lucky','titulo',172,112,treboles([(10,12,.36,-14,4),(84,12,.26,16,4),(120,92,.36,12,4)],tallo=False)+'<g font-family="Segoe UI Black,Segoe UI" font-weight="900" paint-order="stroke" stroke="#17301a" stroke-width="3" stroke-linejoin="round"><text x="3" y="57" font-size="40" textLength="98" lengthAdjust="spacingAndGlyphs" fill="#9be03a">Lucky</text><text x="3" y="98" font-size="44" textLength="92" lengthAdjust="spacingAndGlyphs" fill="#fdb67c">Hub</text></g>'+f'<image href="{w}" x="101" y="0" width="70" height="73"/>',3)
 def gato():
     # Los gatos salen de su propio archivo; acá se les arma la ciudad.
     e={}; t=open(A+'gatos/hacer.py',encoding='utf-8').read(); exec(t[:t.index("render('menu'")],e); O=['#f6c945','#ffdf8a','#e8a94a']

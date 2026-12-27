@@ -198,6 +198,7 @@ impl App {
     pub(super) fn teclado(&mut self, ui: &mut Ui) {
         let mut nuevo = self.cfg.teclado.clone();
         self.recibir_captura(&mut nuevo);
+        self.motor.mostrar(true);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Teclado").size(20.0).strong());
             let nombres = self.auriculares.vista.lock().unwrap().teclados.clone();
@@ -263,6 +264,7 @@ impl App {
         let mut nuevo = self.cfg.teclado.clone();
         self.dejar_captura(&mut nuevo);
         self.poner_teclado(nuevo);
+        self.motor.mostrar(false);
         self.motor.reposar();
     }
 
@@ -431,7 +433,7 @@ impl App {
     }
 
     pub(super) fn con_windows(&mut self, ui: &mut Ui) {
-        if ui.checkbox(&mut self.inicio, "Aplicar al iniciar Windows").on_hover_text("Vale para la cámara, el mouse y las teclas").changed()
+        if ui.checkbox(&mut self.inicio, "Aplicar al iniciar Windows").on_hover_text("Vale para la cámara, el mouse, las teclas y las tabletas").changed()
             && let Err(x) = config::iniciar_con_windows(self.inicio)
         {
             self.inicio = !self.inicio;
@@ -867,8 +869,8 @@ impl App {
                 });
             }
             tarjeta(ui, if l.is_empty() { "No hay ninguno conectado" } else { "¿Falta alguno?" }, |ui| {
-                suave(ui, "Aparecen acá y en el menú al conectarlos: Razer, Logitech, ASTRO y Redragon. Los inalámbricos, también encendidos. Los ASTRO A50, con el interruptor de la base en PC.");
-                suave(ui, "Algunos modelos se presentan a Windows solo como «USB Audio» y no se puede saber su marca. Igual puedes manejarlos en «Sonido de Windows».");
+                suave(ui, "Aparecen acá y en el menú al conectarlos, de cualquier marca. Los inalámbricos, también encendidos. Los ASTRO A50, con el interruptor de la base en PC.");
+                suave(ui, "Los económicos suelen presentarse a Windows sin su marca. Si uno no aparece, igual puedes manejarlos en «Sonido de Windows».");
             });
         });
     }

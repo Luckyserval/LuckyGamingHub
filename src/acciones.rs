@@ -10,7 +10,7 @@ use windows::core::{HSTRING, PCWSTR};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Accion {
     Nada,
-    /// Botón de mouse estándar: 3 rueda, 4 atrás, 5 adelante. Lo envía el propio mouse.
+    /// Botón de mouse estándar: 1 izquierdo, 2 derecho, 3 rueda, 4 atrás, 5 adelante. Lo envía el propio mouse.
     Clic(u8),
     /// Pasa al siguiente de los valores rápidos.
     CicloDpi,
@@ -21,6 +21,8 @@ pub enum Accion {
     Texto(String),
     /// Macro grabada, por nombre.
     Macro(String),
+    /// El lápiz de una tableta borra mientras se aprieta. Lo hace la propia tableta.
+    Borrador,
 }
 
 const CTRL: u16 = 0x11;
@@ -29,12 +31,16 @@ const ALT: u16 = 0x12;
 const WIN: u16 = 0x5B;
 
 /// (grupo, nombre, teclas)
-pub const ATAJOS: [(&str, &str, &[u16]); 20] = [
+pub const ATAJOS: [(&str, &str, &[u16]); 24] = [
     ("Edición", "Copiar", &[CTRL, b'C' as u16]),
     ("Edición", "Pegar", &[CTRL, b'V' as u16]),
     ("Edición", "Cortar", &[CTRL, b'X' as u16]),
     ("Edición", "Deshacer", &[CTRL, b'Z' as u16]),
     ("Edición", "Rehacer", &[CTRL, b'Y' as u16]),
+    ("Dibujo", "Acercar", &[CTRL, 0xBB]),
+    ("Dibujo", "Alejar", &[CTRL, 0xBD]),
+    ("Dibujo", "Tamaño real", &[CTRL, b'0' as u16]),
+    ("Dibujo", "Guardar", &[CTRL, b'S' as u16]),
     ("Multimedia", "Reproducir o pausar", &[0xB3]),
     ("Multimedia", "Pista siguiente", &[0xB0]),
     ("Multimedia", "Pista anterior", &[0xB1]),
@@ -100,6 +106,9 @@ impl Accion {
     pub fn nombre(&self) -> String {
         match self {
             Accion::Nada => "No hacer nada".into(),
+            Accion::Borrador => "Borrar mientras se aprieta".into(),
+            Accion::Clic(1) => "Clic".into(),
+            Accion::Clic(2) => "Clic derecho".into(),
             Accion::Clic(3) => "Clic con la rueda".into(),
             Accion::Clic(4) => "Atrás".into(),
             Accion::Clic(5) => "Adelante".into(),
@@ -137,9 +146,13 @@ pub fn teclas(l: &[u16], apretar: bool) {
     unsafe { SendInput(&i, size_of::<INPUT>() as i32) };
 }
 
-/// Botones 3 (rueda), 4 y 5 (laterales).
+/// Botones 1, 2 (derecho), 3 (rueda), 4 y 5 (laterales).
 pub fn clic(n: u8, apretar: bool) {
     let (f, dato) = match (n, apretar) {
+        (1, true) => (MOUSEEVENTF_LEFTDOWN, 0),
+        (1, false) => (MOUSEEVENTF_LEFTUP, 0),
+        (2, true) => (MOUSEEVENTF_RIGHTDOWN, 0),
+        (2, false) => (MOUSEEVENTF_RIGHTUP, 0),
         (3, true) => (MOUSEEVENTF_MIDDLEDOWN, 0),
         (3, false) => (MOUSEEVENTF_MIDDLEUP, 0),
         (4 | 5, true) => (MOUSEEVENTF_XDOWN, n as u32 - 3),

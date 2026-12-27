@@ -155,13 +155,15 @@ struct Motor {
     /// Hilo del gancho; 0 si no corre.
     hilo: AtomicU32,
     raton: AtomicBool,
+    /// La página de teclado está a la vista: cada tecla se muestra al momento.
+    mirando: AtomicBool,
     avisar: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 static MOTOR: OnceLock<Motor> = OnceLock::new();
 
 fn motor() -> &'static Motor {
-    MOTOR.get_or_init(|| Motor { estado: Default::default(), tareas: Mutex::new(None), hilo: AtomicU32::new(0), raton: AtomicBool::new(false), avisar: Mutex::new(None) })
+    MOTOR.get_or_init(|| Motor { estado: Default::default(), tareas: Mutex::new(None), hilo: AtomicU32::new(0), raton: AtomicBool::new(false), mirando: AtomicBool::new(false), avisar: Mutex::new(None) })
 }
 
 fn mandar(t: Tarea) {
@@ -292,7 +294,7 @@ extern "system" fn al_teclear(codigo: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 let t = (k.scanCode as Tecla & 0xFF) | if k.flags.contains(LLKHF_EXTENDED) { EXT } else { 0 };
                 e.tecla(t, k.vkCode as u16, abajo, Instant::now(), &mut mandar)
             };
-            let aviso = e.capturado.is_some() || e.captura == Some(Captura::Macro);
+            let aviso = e.capturado.is_some() || e.captura == Some(Captura::Macro) || motor().mirando.load(Ordering::Relaxed);
             drop(e);
             if aviso {
                 avisar();
@@ -463,7 +465,7 @@ fn atender(rx: Receiver<Tarea>) {
                             _ => {}
                         }
                     }
-                    Accion::Nada | Accion::CicloDpi => {}
+                    Accion::Nada | Accion::CicloDpi | Accion::Borrador => {}
                 }
                 if let Some(vieja) = puestas.insert(o, a) {
                     soltar(&vieja);
@@ -514,6 +516,15 @@ fn guardar_calor() {
     if let Some(c) = c {
         c.guardar();
     }
+}
+
+/// La ventana pide a Windows el teclado y el mouse «en crudo», y mientras está al frente eso deja
+/// a los ganchos de este mismo programa sin avisos. No hace falta: la escritura llega por otro lado.
+pub fn soltar_crudo() {
+    use windows::Win32::UI::Input::{RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices};
+    // Página 1: 2 es mouse y 6, teclado.
+    let l = [2, 6].map(|u| RAWINPUTDEVICE { usUsagePage: 1, usUsage: u, dwFlags: RIDEV_REMOVE, ..Default::default() });
+    let _ = unsafe { RegisterRawInputDevices(&l, size_of::<RAWINPUTDEVICE>() as u32) };
 }
 
 /// Acción de un botón que avisa el propio mouse (G309).
@@ -621,6 +632,10 @@ impl Control {
     pub fn mirar(&self) -> Mirada {
         let e = motor().estado.lock().unwrap();
         Mirada { pausado: e.pausado, grabado: e.grabado.len(), calor: e.calor.clone(), abajo: e.abajo.keys().copied().collect() }
+    }
+
+    pub fn mostrar(&self, si: bool) {
+        motor().mirando.store(si, Ordering::Relaxed);
     }
 
     pub fn pausar(&self, si: bool) {
@@ -820,6 +835,50 @@ mod pruebas {
         assert_eq!(nombre(0x1E).chars().count(), 1);
         let t = serde_json::to_string(&con(0x3A, Accion::Macro("a".into()))).unwrap();
         assert_eq!(serde_json::from_str::<Ajustes>(&t).unwrap(), con(0x3A, Accion::Macro("a".into())));
+    }
+
+    /// Con una ventana propia al frente que escucha en crudo, como la de la app: F23 no hace nada visible.
+    #[test]
+    #[ignore]
+    fn cuenta_con_la_ventana_al_frente() {
+        use windows::Win32::UI::Input::*;
+        use windows::core::w;
+        let mut c = Control::iniciar(&Ajustes { calor: true, ..Default::default() }, || {});
+        unsafe {
+            let v = CreateWindowExW(Default::default(), w!("STATIC"), w!("prueba"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 0, 0, 200, 80, None, None, None, None).unwrap();
+            let atender = |ms: u64| {
+                let fin = Instant::now() + Duration::from_millis(ms);
+                let mut m = MSG::default();
+                while Instant::now() < fin {
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            let _ = SetForegroundWindow(v);
+            atender(200);
+            let al_frente = GetForegroundWindow() == v;
+            let contar = || {
+                let n = || motor().estado.lock().unwrap().calor.teclas.get(&0x6E).copied().unwrap_or(0);
+                let antes = n();
+                for f in [KEYBD_EVENT_FLAGS(0), KEYEVENTF_KEYUP] {
+                    let i = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(0x86), wScan: 0x6E, dwFlags: f, dwExtraInfo: PRUEBA, ..Default::default() } } };
+                    SendInput(&[i], size_of::<INPUT>() as i32);
+                    atender(80);
+                }
+                n() - antes
+            };
+            let l = [2, 6].map(|u| RAWINPUTDEVICE { usUsagePage: 1, usUsage: u, dwFlags: RIDEV_DEVNOTIFY, hwndTarget: v });
+            RegisterRawInputDevices(&l, size_of::<RAWINPUTDEVICE>() as u32).unwrap();
+            let con_crudo = contar();
+            soltar_crudo();
+            let sin_crudo = contar();
+            let _ = DestroyWindow(v);
+            c.cerrar();
+            println!("al frente: {al_frente}; contó {con_crudo} escuchando en crudo y {sin_crudo} después");
+            assert_eq!(sin_crudo, 1);
+        }
     }
 
     /// Con el gancho real: F23 se convierte en F24 y una macro corre. No escribe nada visible.

@@ -45,11 +45,15 @@ pub struct Config {
     pub teclado: crate::teclas::Ajustes,
     /// Pedales, marchas y giro de cada volante, por fabricante y modelo.
     pub volantes: BTreeMap<String, crate::volantes::Aprendido>,
+    /// Lo elegido para cada tableta gráfica, por modelo.
+    pub tabletas: BTreeMap<String, crate::tabletas::Ajustes>,
     /// Clave del tema elegido.
     pub tema: Option<String>,
+    /// Colores y dibujos del tema personalizado.
+    pub personal: crate::tema::Personal,
     /// No buscar versiones nuevas al abrir.
     pub no_buscar: bool,
-    /// Abrir sin la animación del serval.
+    /// Abrir sin la animación del trébol.
     pub sin_entrada: bool,
     /// Lo que está plegado en el menú: «Auriculares» o el nombre de cada auricular.
     pub plegados: std::collections::BTreeSet<String>,
@@ -61,7 +65,14 @@ pub struct Config {
 
 /// Carpeta de datos de Windows, para cuando no se puede guardar junto al programa.
 fn respaldo() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join(crate::tema::NOMBRE))
+    let datos = PathBuf::from(std::env::var_os("APPDATA")?);
+    let nueva = datos.join(crate::tema::NOMBRE);
+    // Con el nombre anterior de la app: se muda entera, con el mapa de calor.
+    let vieja = datos.join("LuckyGamingHub");
+    if vieja.is_dir() && !nueva.exists() && std::fs::rename(&vieja, &nueva).is_err() {
+        return Some(vieja);
+    }
+    Some(nueva)
 }
 
 /// ¿Lo que se guarde ahí va a seguir estando? Abierto desde el zip, Windows usa una carpeta temporal.
@@ -97,16 +108,23 @@ impl Config {
         let r = ruta();
         // Si antes se abrió desde el zip y ahora desde su carpeta, sigue con lo que ya se había elegido.
         let previa = || std::fs::read(respaldo()?.join("config.json")).ok();
-        let Some(t) = std::fs::read(&r).ok().or_else(previa) else { return Self::default() };
+        let Some(t) = std::fs::read(&r).ok().or_else(previa) else { return Self::nueva() };
         Self::de(&t).unwrap_or_else(|| {
             // No se pisa un archivo dañado: puede tener perfiles rescatables.
             let _ = std::fs::rename(&r, r.with_extension("dañado.json"));
-            Self::default()
+            Self::nueva()
         })
+    }
+
+    /// La primera vez que se abre.
+    fn nueva() -> Self {
+        Self { tema: Some(crate::tema::INICIAL.into()), ..Default::default() }
     }
 
     fn de(t: &[u8]) -> Option<Self> {
         let mut c: Self = serde_json::from_slice(t).ok()?;
+        // Hasta la 1.1.1 no elegir era usar el de servales: quien ya lo tenía lo conserva.
+        c.tema.get_or_insert("serval".into());
         let vieja = Webcam { perfiles: std::mem::take(&mut c.perfiles), predeterminado: c.predeterminado.take(), formato: c.formato.take(), espejo: std::mem::take(&mut c.espejo) };
         if vieja != Webcam::default() {
             c.camaras.entry(crate::camara::KIYO.into()).or_insert(vieja);
@@ -122,7 +140,7 @@ impl Config {
 
     /// ¿Hace falta el proceso de fondo cuando no hay ventana?
     pub fn en_fondo(&self) -> bool {
-        self.raton_en_fondo() || self.teclado.en_fondo()
+        self.raton_en_fondo() || self.teclado.en_fondo() || self.tabletas.values().any(|t| t.maneja)
     }
 
     pub fn raton_en_fondo(&self) -> bool {
@@ -181,13 +199,14 @@ mod pruebas {
         // Se guarda en el lugar nuevo y se vuelve a leer igual, con su tema.
         let t = serde_json::to_vec(&c).unwrap();
         assert!(Config::de(&t).unwrap() == c && c.tema.as_deref() == Some("gatos"));
+        assert_eq!((Config::de(b"{}").unwrap().tema.as_deref(), Config::nueva().tema.as_deref()), (Some("serval"), Some("treboles")));
         assert!(Config::de(b"{}").unwrap().camaras.is_empty() && Config::de(b"{").is_none());
     }
 
     #[test]
     fn no_guarda_donde_se_perderia() {
         let base = std::env::current_exe().unwrap().parent().unwrap().join(format!("prueba-carpeta-{}", std::process::id()));
-        let zip = base.join("Temp1_LuckyGamingHub.zip");
+        let zip = base.join("Temp1_LuckyHub.zip");
         std::fs::create_dir_all(&zip).unwrap();
         assert!(!duradera(&zip, &base));
         assert!(duradera(&zip, &base.join("otra")));

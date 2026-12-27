@@ -143,12 +143,12 @@ def letras():
     """El nombre en un renglón, con las letras separadas, y dónde empieza y termina cada una (en milésimas del ancho)."""
     from PIL import ImageFont
     f=ImageFont.truetype('C:/Windows/Fonts/seguibl.ttf',92); x,t=8,''
-    for i,k in enumerate('LuckyGamingHub'):
+    for i,k in enumerate('LuckyHub'):
         t+=f'<text x="{x:.1f}" y="92" fill="{"#a8e84a" if i<5 else LUCKY.p}">{k}</text>'; x+=f.getlength(k)+5+(8 if i==4 else 0)
     w=math.ceil(x+3); im=render('serval','letras',w,124,f'<g font-family="Segoe UI Black" font-weight="900" font-size="92">{t}</g>',2)
     a=im.getchannel('A').point(lambda v:255 if v>8 else 0); lleno=[a.crop((q,0,q+1,a.height)).getbbox() is not None for q in range(a.width)]
-    c=[q for q in range(1,a.width) if lleno[q]!=lleno[q-1]]; assert len(c)==28,len(c)
-    open(A+'serval/letras.txt','w',newline='\n').write('\n'.join(f'{(c[k]-2)*1000/a.width:.2f} {(c[k+1]+2)*1000/a.width:.2f}' for k in range(0,28,2))+'\n')
+    c=[q for q in range(1,a.width) if lleno[q]!=lleno[q-1]]; assert len(c)==16,len(c)
+    open(A+'serval/letras.txt','w',newline='\n').write('\n'.join(f'{(c[k]-2)*1000/a.width:.2f} {(c[k+1]+2)*1000/a.width:.2f}' for k in range(0,16,2))+'\n')
 despeja()
 if __name__=='__main__':
     letras(); cuadros()

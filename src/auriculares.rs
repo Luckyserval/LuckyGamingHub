@@ -1,4 +1,4 @@
-//! Auriculares Razer, Logitech, ASTRO y Redragon conectados. Los A50 tienen su propio módulo.
+//! Auriculares conectados, de cualquier marca. Los A50 tienen su propio módulo.
 //!
 //! De los Logitech se lee la batería y se ajusta cuánto se oye la propia voz, con los mensajes
 //! que documenta HeadsetControl (https://github.com/Sapd/HeadsetControl). El código es propio.
@@ -213,22 +213,109 @@ fn ratones(api: &HidApi) -> Vec<(String, bool)> {
         }
         vistos.push(id);
         let logitech = id.0 == LOGITECH;
-        r.push((if logitech { con_marca("Logitech", n) } else if n.is_empty() { "Mouse".into() } else { n.into() }, logitech));
+        r.push((crate::marcas::mouse(id.0, n), logitech));
     }
     r
 }
 
-fn con_marca(marca: &str, n: &str) -> String {
+pub fn con_marca(marca: &str, n: &str) -> String {
     if n.to_lowercase().contains(&marca.to_lowercase()) { n.trim().into() } else { format!("{marca} {}", n.trim()) }
 }
 
 /// Palabras que delatan la marca en el nombre que muestra Windows.
 const PISTAS: &[(&str, &[&str])] = &[
     ("Redragon", &["redragon"]),
-    ("Razer", &["razer", "kraken", "blackshark", "barracuda", "razer nari", "hammerhead"]),
+    ("Razer", &["razer", "kraken", "blackshark", "barracuda", "hammerhead"]),
     ("ASTRO", &["astro a", "astro c", "mixamp"]),
     ("Logitech", &["logitech", "logi zone", "g pro x", "pro x wireless", "g733", "g535", "g533", "g435", "g335", "g522", "g432", "g431", "g433", "g633", "g635", "g933", "g935"]),
+    // De juego.
+    ("HyperX", &["hyperx", "cloud ii", "cloud alpha", "cloud flight", "cloud stinger"]),
+    ("SteelSeries", &["steelseries", "arctis"]),
+    ("Corsair", &["corsair", "hs55", "hs65", "hs70", "hs80", "virtuoso", "void elite"]),
+    ("Turtle Beach", &["turtle beach"]),
+    ("ROCCAT", &["roccat"]),
+    ("EPOS", &["epos", "gsp 370", "gsp 670", "gsx 1000"]),
+    ("ASUS", &["asus", "rog delta", "rog strix", "rog theta", "tuf gaming h"]),
+    ("MSI", &["msi", "immerse gh"]),
+    ("Cooler Master", &["cooler master"]),
+    ("NZXT", &["nzxt"]),
+    ("Alienware", &["alienware"]),
+    ("Audeze", &["audeze", "maxwell"]),
+    ("Fantech", &["fantech"]),
+    ("Onikuma", &["onikuma"]),
+    ("T-Dagger", &["t-dagger"]),
+    ("Havit", &["havit"]),
+    ("Marvo", &["marvo"]),
+    ("Cougar", &["cougar"]),
+    ("Trust", &["trust"]),
+    ("Sharkoon", &["sharkoon"]),
+    ("Thermaltake", &["thermaltake"]),
+    ("Bloody", &["bloody"]),
+    ("Mars Gaming", &["mars gaming"]),
+    ("XPG", &["xpg"]),
+    // De música y uso general.
+    ("JBL", &["jbl"]),
+    ("ViewSonic", &["viewsonic"]),
+    ("Genius", &["genius"]),
+    ("Noga", &["noga"]),
+    ("Sony", &["sony", "wh-1000", "wf-1000", "wh-ch", "wf-c", "inzone"]),
+    ("Samsung", &["samsung", "galaxy buds"]),
+    ("Apple", &["airpods"]),
+    ("Beats", &["beats"]),
+    ("Bose", &["bose"]),
+    ("Xiaomi", &["xiaomi", "redmi buds", "mi true wireless"]),
+    ("Sennheiser", &["sennheiser", "momentum true", "momentum 3", "momentum 4"]),
+    ("Audio-Technica", &["audio-technica", "ath-"]),
+    ("AKG", &["akg"]),
+    ("Philips", &["philips"]),
+    ("Panasonic", &["panasonic"]),
+    ("Skullcandy", &["skullcandy"]),
+    ("Edifier", &["edifier"]),
+    ("Soundcore", &["soundcore", "anker"]),
+    ("Marshall", &["marshall"]),
+    ("Jabra", &["jabra"]),
+    ("Poly", &["plantronics", "poly voyager", "poly blackwire"]),
+    ("Creative", &["creative"]),
+    ("Motorola", &["motorola", "moto buds"]),
+    ("Huawei", &["huawei", "freebuds"]),
+    ("Nothing", &["nothing ear"]),
+    ("QCY", &["qcy"]),
+    ("Haylou", &["haylou"]),
+    ("Baseus", &["baseus"]),
+    ("SoundPEATS", &["soundpeats"]),
+    ("Lenovo", &["lenovo", "thinkplus"]),
+    ("Klip Xtreme", &["klip xtreme"]),
+    ("Kolke", &["kolke"]),
+    ("Noblex", &["noblex"]),
+    ("Philco", &["philco"]),
 ];
+
+/// Parlantes y pantallas de esas mismas marcas.
+const OTRA_COSA: &[&str] = &["flip", "charge", "boombox", "xtreme 2", "xtreme 3", "xtreme 4", "partybox", "jbl go", "clip", "soundbar", "speaker", "parlante", "monitor", "display", " tv", "webcam", "camera", "stage"];
+
+/// Placas de sonido del equipo: ahí puede haber cualquier auricular enchufado.
+const PLACAS: &[&str] = &["realtek", "high definition audio", "conexant", "nvidia", "intel", "amd", "via hd", "idt", "steam", "virtual", "voicemeeter", "cable"];
+
+/// Marca y modelo si el nombre los delata.
+fn con_pista(n: &str) -> Option<String> {
+    let bajo = n.to_lowercase();
+    if OTRA_COSA.iter().any(|p| bajo.contains(p)) {
+        return None;
+    }
+    PISTAS.iter().find(|(_, p)| p.iter().any(|p| if p.ends_with([' ', '-']) || p.len() > 6 { bajo.contains(p) } else { crate::marcas::palabra(&bajo, p) })).map(|(m, _)| con_marca(m, n))
+}
+
+/// Lo que Windows presenta como auricular aunque la marca no se conozca, como los económicos.
+fn sin_pista(windows: &str, n: &str) -> Option<String> {
+    let (que, bajo) = (windows.to_lowercase(), n.to_lowercase());
+    let auricular = ["auricular", "audífono", "headphone", "headset", "cascos"].iter().any(|p| que.starts_with(p));
+    let ajeno = PLACAS.iter().chain(OTRA_COSA).any(|p| bajo.contains(p));
+    if !auricular || ajeno || !windows.contains('(') || n.is_empty() {
+        return None;
+    }
+    let chip = bajo.starts_with("usb ") || bajo.contains("pnp") || bajo.starts_with("c-media");
+    Some(if chip { format!("Auriculares genéricos ({n})") } else { n.into() })
+}
 
 /// Nombre del aparato a partir del de Windows: «Auriculares (2- Astro A50 Game)» → «Astro A50».
 fn limpiar(n: &str) -> &str {
@@ -245,9 +332,7 @@ pub fn juntar(usb: &[Auricular], salidas: impl Iterator<Item = String>) -> Vec<A
     let mut r = usb.to_vec();
     for s in salidas {
         let n = limpiar(&s);
-        let bajo = n.to_lowercase();
-        let Some((marca, _)) = PISTAS.iter().find(|(_, p)| p.iter().any(|p| bajo.contains(p))) else { continue };
-        let n = con_marca(marca, n);
+        let Some(n) = con_pista(n).or_else(|| sin_pista(&s, n)) else { continue };
         let bajo = n.to_lowercase();
         if !r.iter().any(|a| coincide(&a.nombre.to_lowercase(), &bajo)) {
             r.push(Auricular::solo(n));
@@ -263,7 +348,12 @@ fn coincide(nuestro: &str, windows: &str) -> bool {
 
 /// ¿Este dispositivo de sonido de Windows es de ese auricular?
 pub fn es_de(nombre: &str, windows: &str) -> bool {
-    juntar(&[], std::iter::once(windows.to_string())).first().is_some_and(|a| coincide(&nombre.to_lowercase(), &a.nombre.to_lowercase()))
+    let n = limpiar(windows);
+    match con_pista(n) {
+        Some(n) => coincide(&nombre.to_lowercase(), &n.to_lowercase()),
+        // El micrófono de uno genérico lleva el mismo nombre que su salida.
+        None => nombre == n || nombre.strip_prefix("Auriculares genéricos (").and_then(|r| r.strip_suffix(')')) == Some(n),
+    }
 }
 
 enum Orden {
@@ -383,6 +473,19 @@ mod pruebas {
         assert!(es_de("Razer Kraken V3", "Micrófono (Razer Kraken V3)"));
         assert!(!es_de("Razer Kraken V3", "Altavoces (G733 Gaming Headset)"));
         assert!(!es_de("Logitech G733", "Altavoces (Realtek(R) Audio)"));
+    }
+
+    #[test]
+    fn otras_marcas() {
+        let l = [
+            "Auriculares (JBL TUNE510BT)", "Altavoces (JBL Flip 5)", "Altavoces (JBL Quantum 100)", "Altavoces (HyperX Cloud II)", "VX2718 (NVIDIA High Definition Audio)", "Auriculares (Realtek(R) Audio)",
+            "Auriculares (USB PnP Sound Device)", "Altavoces (USB Audio Device)", "Auriculares (XYZ-77)", "Auriculares (Arctis 7 Game)", "ViewSonic (Intel(R) Display Audio)", "Auriculares (NOGA NG-918)",
+        ];
+        let r = juntar(&[], l.iter().map(|s| s.to_string()));
+        let r: Vec<_> = r.iter().map(|a| a.nombre.as_str()).collect();
+        assert_eq!(r, ["JBL TUNE510BT", "JBL Quantum 100", "HyperX Cloud II", "Auriculares genéricos (USB PnP Sound Device)", "XYZ-77", "SteelSeries Arctis 7", "NOGA NG-918"]);
+        assert!(es_de(r[3], "Micrófono (USB PnP Sound Device)") && es_de(r[4], "Micrófono (2- XYZ-77)") && !es_de(r[4], "Micrófono (Realtek(R) Audio)"));
+        assert!(es_de(r[5], "Micrófono (Arctis 7 Chat)"));
     }
 
     #[test]
