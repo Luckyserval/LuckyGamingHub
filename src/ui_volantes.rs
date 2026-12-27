@@ -1,24 +1,28 @@
 //! Página de volantes, pedales y cambios.
 
 use super::*;
-use crate::volantes::{self, Ajuste, Aparato, Aprendido, Aprendiz, EJE_X, Orden, PEDALES, Pedal, Tipo};
+use crate::volantes::{self, Ajuste, Aparato, Aprendido, Aprendiz, EJE_X, MARCHAS, Orden, PEDALES, Pedal, Reposo, Tipo};
+use crate::prueba_volante::{Fase, Prueba};
+use std::time::Instant;
 
 /// Lo que se está identificando, y en qué aparato.
 enum Aprende {
     Pedal(String, Pedal, Aprendiz),
     Marcha(String, u8, Vec<u16>),
+    /// Dónde descansan los pedales.
+    Reposo(String, Reposo),
 }
 
 #[derive(Default)]
 pub struct Pagina {
     aprende: Option<Aprende>,
+    copiado: Option<Instant>,
     /// Mostrar también mandos y joysticks.
     otros: bool,
 }
 
-const MARCHAS: [(u8, &str); 10] = [(0, "R"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "−"), (9, "+")];
-
-fn barra(ui: &mut Ui, titulo: &str, v: Option<f32>, activo: bool) -> bool {
+fn barra(ui: &mut Ui, titulo: &str, v: Option<f32>, pide: Option<&str>) -> bool {
+    let activo = pide.is_some();
     let (r, resp) = ui.allocate_exact_size(vec2(84.0, 150.0), Sense::click());
     let caja = Rect::from_min_max(r.min + vec2(22.0, 0.0), pos2(r.right() - 22.0, r.bottom() - 40.0));
     let borde = if activo { Stroke::new(2.0, tema().pluma) } else { Stroke::new(1.0, if resp.hovered() { tema().suave } else { tema().borde }) };
@@ -27,7 +31,7 @@ fn barra(ui: &mut Ui, titulo: &str, v: Option<f32>, activo: bool) -> bool {
         let alto = (caja.height() - 6.0) * v;
         ui.painter().rect_filled(Rect::from_min_max(pos2(caja.left() + 3.0, caja.bottom() - 3.0 - alto), caja.max - vec2(3.0, 3.0)), 3, tema().pluma);
     }
-    let abajo = if activo { "Písalo".into() } else { v.map_or("Identificar".into(), |v| format!("{:.0} %", v * 100.0)) };
+    let abajo = pide.map(String::from).unwrap_or_else(|| v.map_or("Identificar".into(), |v| format!("{:.0} %", v * 100.0)));
     ui.painter().text(pos2(r.center().x, r.bottom() - 27.0), Align2::CENTER_CENTER, titulo, FontId::proportional(12.0), tema().texto);
     ui.painter().text(pos2(r.center().x, r.bottom() - 10.0), Align2::CENTER_CENTER, abajo, FontId::proportional(11.5), if activo { tema().pluma } else { tema().suave });
     resp.on_hover_text("Toca para identificarlo: písalo a fondo y suéltalo").clicked()
@@ -56,6 +60,10 @@ impl App {
     pub(super) fn volantes(&mut self, ui: &mut Ui) {
         let (l, buscado, error) = self.volantes.vista.lock().unwrap().mirar();
         self.aprender(&l);
+        if matches!(self.vol.aprende, Some(Aprende::Pedal(..) | Aprende::Reposo(..))) {
+            // El tiempo de espera corre aunque el aparato no mande nada nuevo.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
         ui.horizontal(|ui| {
             ui.label(RichText::new("Volantes, pedales y cambios").size(20.0).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -70,7 +78,13 @@ impl App {
             ui.colored_label(tema().mal, e);
             ui.add_space(6.0);
         }
-        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+        // Desarrollo: baja la página para la foto.
+        let bajar = if cfg!(debug_assertions) { std::env::var("LUCKY_BAJAR").ok().and_then(|v| v.parse().ok()) } else { None };
+        let mut area = ScrollArea::vertical().auto_shrink(false);
+        if let Some(y) = bajar {
+            area = area.vertical_scroll_offset(y);
+        }
+        area.show(ui, |ui| {
             let mut hay = false;
             let otros = self.vol.otros;
             for a in l.iter().filter(|a| a.tipo != Tipo::Otro || otros) {
@@ -88,18 +102,78 @@ impl App {
 
     pub(super) fn dejar_volantes(&mut self) {
         self.vol.aprende = None;
+        // Sin la página no se lee: una prueba a medias no serviría.
+        let mut v = self.volantes.vista.lock().unwrap();
+        v.prueba = v.prueba.take().filter(|p| p.fase == Fase::Lista);
+    }
+
+    fn probar_volante(&mut self, ui: &mut Ui, a: &Aparato, g: &Aprendido) {
+        let ahora = Instant::now();
+        let (mut empezar, mut cerrar, mut terminar) = (false, false, false);
+        let p = {
+            let mut v = self.volantes.vista.lock().unwrap();
+            v.prueba.as_mut().filter(|p| p.ruta == a.ruta).map(|p| {
+                p.avanzar(ahora);
+                p.clone()
+            })
+        };
+        ui.add_space(6.0);
+        match &p {
+            None => empezar = ui.button("Iniciar prueba").on_hover_text("Mide los pedales sueltos, todo su recorrido y si vuelven, y arma un resumen para copiar").clicked(),
+            Some(p) if p.fase == Fase::Lista => {
+                let t = p.resumen(a, g);
+                ui.horizontal(|ui| {
+                    if ui.button("Copiar resumen").on_hover_text("No incluye nada personal").clicked() {
+                        ui.ctx().copy_text(t.clone());
+                        self.vol.copiado = Some(ahora);
+                    }
+                    empezar = ui.button("Repetir la prueba").clicked();
+                    cerrar = ui.button("Cerrar").clicked();
+                    if self.vol.copiado.is_some_and(|t| t.elapsed().as_secs() < 3) {
+                        ui.colored_label(tema().bien, "Copiado");
+                    }
+                });
+                ui.add_space(4.0);
+                suave(ui, t.trim_end());
+            }
+            Some(p) => {
+                ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+                let que = match p.fase {
+                    Fase::Quieto => "1 de 3: no toques nada…",
+                    Fase::Mover => "2 de 3: pisa cada pedal a fondo un par de veces, gira el volante de tope a tope y aprieta los botones y cambios.",
+                    _ => "3 de 3: suelta todo y no toques nada…",
+                };
+                ui.colored_label(tema().pluma, que);
+                ui.horizontal(|ui| {
+                    terminar = p.fase == Fase::Mover && ui.button("Ya moví todo").clicked();
+                    cerrar = ui.button("Cancelar").clicked();
+                });
+            }
+        }
+        let mut v = self.volantes.vista.lock().unwrap();
+        if empezar {
+            v.prueba = Some(Prueba::nueva(&a.ruta, ahora));
+            self.vol.aprende = None;
+        } else if cerrar {
+            v.prueba = None;
+        } else if terminar && let Some(p) = &mut v.prueba {
+            p.terminar(ahora);
+        }
     }
 
     fn aprender(&mut self, l: &[Aparato]) {
         let listo = match &mut self.vol.aprende {
             None => return,
             Some(Aprende::Pedal(r, p, x)) => l.iter().find(|a| a.ruta == *r).map(|a| {
-                x.mirar(&a.ejes).map(|v| {
+                x.mirar(&a.ejes, Instant::now()).map(|v| {
                     let g = self.cfg.volantes.entry(a.clave.clone()).or_default();
                     // Un eje es un solo pedal.
                     g.pedales.retain(|_, o| o.eje != v.eje);
                     g.pedales.insert(*p, v);
                 })
+            }),
+            Some(Aprende::Reposo(r, x)) => l.iter().find(|a| a.ruta == *r).map(|a| {
+                x.mirar(&a.ejes, Instant::now()).map(|v| self.cfg.volantes.entry(a.clave.clone()).or_default().pedales.extend(v))
             }),
             Some(Aprende::Marcha(r, m, antes)) => l.iter().find(|a| a.ruta == *r).map(|a| {
                 let nuevo = a.apretados.iter().find(|b| !antes.contains(b)).copied();
@@ -141,9 +215,12 @@ impl App {
                 }
                 if a.tipo != Tipo::Cambios || !g.pedales.is_empty() || !a.ejes.is_empty() {
                     for (p, n) in PEDALES {
-                        let activo = matches!(&self.vol.aprende, Some(Aprende::Pedal(r, x, _)) if *r == a.ruta && *x == p);
-                        if barra(ui, n, g.pedal(p, &a.ejes), activo) {
-                            self.vol.aprende = (!activo).then(|| Aprende::Pedal(a.ruta.clone(), p, Aprendiz::nuevo(&a.ejes)));
+                        let pide = match &self.vol.aprende {
+                            Some(Aprende::Pedal(r, x, i)) if *r == a.ruta && *x == p => Some(if i.soltado() { "No lo pises" } else { "Písalo" }),
+                            _ => None,
+                        };
+                        if barra(ui, n, g.pedal(p, &a.ejes), pide) {
+                            self.vol.aprende = pide.is_none().then(|| Aprende::Pedal(a.ruta.clone(), p, Aprendiz::nuevo(&a.ejes)));
                         }
                     }
                 }
@@ -164,6 +241,16 @@ impl App {
                     });
                 }
             });
+            if PEDALES.iter().any(|(p, _)| g.pedal(*p, &a.ejes).is_some()) {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let mide = matches!(&self.vol.aprende, Some(Aprende::Reposo(r, _)) if *r == a.ruta);
+                    if ui.add_enabled(!mide, Button::new("Poner en 0 %")).on_hover_text("Mide dónde descansa cada pedal. Solo cambia lo que muestra esta app, no lo que recibe el juego").clicked() {
+                        self.vol.aprende = Some(Aprende::Reposo(a.ruta.clone(), Reposo::nuevo(&g, &a.ejes, Instant::now())));
+                    }
+                    suave(ui, if mide { "Midiendo: no pises ningún pedal…" } else { "Si un pedal suelto no baja a 0 %, suéltalos todos y toca aquí." });
+                });
+            }
             if a.botones > 0 {
                 ui.add_space(6.0);
                 self.marchas(ui, a, &g);
@@ -180,6 +267,7 @@ impl App {
                     }
                 });
             }
+            self.probar_volante(ui, a, &g);
             self.ajustar_volante(ui, a, &g, giro);
         });
     }
@@ -250,25 +338,56 @@ impl App {
                 false
             });
         }
-        if a.ajuste == Ajuste::Hidpp {
-            if let Some(f) = a.fuerza {
-                fila(ui, "Fuerza", |ui| {
-                    if let Some(v) = deslizar(ui, "fuerza", f as u16, 0..=100, 5, " %") {
-                        self.volantes.enviar(Orden::Fuerza(a.ruta.clone(), v as u8));
-                    }
-                    false
-                });
-            }
-        } else {
-            fila(ui, "Centrado automático", |ui| {
-                if let Some(v) = deslizar(ui, "centrado", g.centrado.unwrap_or(0) as u16, 0..=100, 5, " %") {
-                    nuevo.centrado = Some(v as u8);
-                    self.volantes.enviar(Orden::Centrado(a.ruta.clone(), v as u8));
+        ui.add_space(4.0);
+        ui.label(RichText::new("Fuerza del volante (force feedback)").strong());
+        if let Some(f) = a.fuerza.filter(|_| a.ajuste == Ajuste::Hidpp) {
+            fila(ui, "Intensidad general", |ui| {
+                if let Some(v) = deslizar(ui, "fuerza", f as u16, 0..=100, 5, " %") {
+                    self.volantes.enviar(Orden::Fuerza(a.ruta.clone(), v as u8));
                 }
                 false
             });
         }
-        suave(ui, "El volante lo olvida al desconectarse. Si G HUB está abierto, puede volver a poner sus valores; algunos juegos también.");
+        type Efecto = (&'static str, &'static str, fn(&mut Aprendido) -> &mut Option<u8>, fn(String, u8) -> Orden);
+        let efectos: [Efecto; 3] = [
+            ("Centrado automático", "Un resorte lo lleva al medio", |g| &mut g.centrado, Orden::Centrado),
+            ("Amortiguación", "Frena más cuanto más rápido giras", |g| &mut g.amortiguacion, Orden::Amortiguacion),
+            ("Fricción", "Peso parejo al girar", |g| &mut g.friccion, Orden::Friccion),
+        ];
+        for (n, ayuda, campo, orden) in efectos.into_iter().take(if a.ajuste == Ajuste::Centrado { 1 } else { 3 }) {
+            fila(ui, n, |ui| {
+                let actual = campo(&mut nuevo).unwrap_or(0) as u16;
+                if let Some(v) = deslizar(ui, n, actual, 0..=100, 5, " %") {
+                    *campo(&mut nuevo) = Some(v as u8);
+                    self.volantes.enviar(orden(a.ruta.clone(), v as u8));
+                }
+                suave(ui, ayuda);
+                false
+            });
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Probar la fuerza").on_hover_text("Un tirón suave y corto hacia cada lado. Sostén el volante y cierra el juego antes").clicked() {
+                self.volantes.enviar(Orden::Probar(a.ruta.clone()));
+            }
+            if ui.button("Volver a aplicar").on_hover_text("Envía otra vez el giro y los efectos elegidos").clicked() {
+                if a.ajuste != Ajuste::Centrado && let Some(v) = nuevo.giro {
+                    self.volantes.enviar(Orden::Giro(a.ruta.clone(), v));
+                }
+                for (_, _, campo, orden) in efectos {
+                    if let Some(v) = *campo(&mut nuevo) {
+                        self.volantes.enviar(orden(a.ruta.clone(), v));
+                    }
+                }
+            }
+            if ui.button("Quitar las fuerzas").on_hover_text("Apaga el centrado, la amortiguación, la fricción y cualquier efecto que haya quedado puesto").clicked() {
+                (nuevo.centrado, nuevo.amortiguacion, nuevo.friccion) = (None, None, None);
+                self.volantes.enviar(Orden::Soltar(a.ruta.clone()));
+            }
+        });
+        if a.ajuste != Ajuste::Hidpp {
+            suave(ui, "Este modelo no guarda una intensidad general: se elige en cada juego o en G HUB.");
+        }
+        suave(ui, "El volante olvida estos ajustes al desconectarse. Cada juego pone su propia fuerza, y puede cambiarlos o quitarlos, igual que G HUB si está abierto.");
         if nuevo != *g {
             self.cfg.volantes.insert(a.clave.clone(), nuevo);
             self.guardar_cfg();

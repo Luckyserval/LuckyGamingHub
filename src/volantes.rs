@@ -5,6 +5,7 @@
 //! de Linux (hid-lg4ff y hid-logitech-hidpp) y de linux-steering-wheels; el código es propio.
 
 use crate::aparatos::Aparatos;
+use crate::prueba_volante::{Fase, Prueba};
 use hidapi::{DeviceInfo, HidApi, HidDevice};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -197,6 +198,12 @@ pub enum Pedal {
 
 pub const PEDALES: [(Pedal, &str); 4] = [(Pedal::Acelerador, "Acelerador"), (Pedal::Freno, "Freno"), (Pedal::Embrague, "Embrague"), (Pedal::FrenoDeMano, "Freno de mano")];
 
+pub const MARCHAS: [(u8, &str); 10] = [(0, "R"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5"), (6, "6"), (7, "7"), (8, "−"), (9, "+")];
+
+pub fn nombre_marcha(m: u8) -> &'static str {
+    MARCHAS.iter().find(|x| x.0 == m).map_or("?", |x| x.1)
+}
+
 /// Un pedal aprendido: su eje y los valores suelto y a fondo.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Recorrido {
@@ -205,10 +212,14 @@ pub struct Recorrido {
     pub fondo: f32,
 }
 
+/// Lo que no cuenta en cada punta del recorrido: el resorte y el sensor no vuelven siempre al mismo valor.
+const MARGEN_SUELTO: f32 = 0.06;
+const MARGEN_FONDO: f32 = 0.02;
+
 impl Recorrido {
     pub fn valor(&self, v: f32) -> f32 {
         let d = self.fondo - self.suelto;
-        if d.abs() < 0.01 { 0.0 } else { ((v - self.suelto) / d).clamp(0.0, 1.0) }
+        if d.abs() < 0.01 { 0.0 } else { (((v - self.suelto) / d - MARGEN_SUELTO) / (1.0 - MARGEN_SUELTO - MARGEN_FONDO)).clamp(0.0, 1.0) }
     }
 }
 
@@ -221,12 +232,19 @@ pub struct Aprendido {
     pub marchas: BTreeMap<u8, u16>,
     pub giro: Option<u16>,
     pub centrado: Option<u8>,
+    pub amortiguacion: Option<u8>,
+    pub friccion: Option<u8>,
 }
 
 impl Aprendido {
     pub fn pedal(&self, p: Pedal, ejes: &[(Eje, f32)]) -> Option<f32> {
+        let r = self.recorrido(p, ejes)?;
+        ejes.iter().find(|e| e.0 == r.eje).map(|e| r.valor(e.1))
+    }
+
+    pub fn recorrido(&self, p: Pedal, ejes: &[(Eje, f32)]) -> Option<Recorrido> {
         if let Some(r) = self.pedales.get(&p) {
-            return ejes.iter().find(|e| e.0 == r.eje).map(|e| r.valor(e.1));
+            return Some(*r);
         }
         // Algunos aparatos dicen por sí mismos qué pedal es cada eje.
         let propios: &[Eje] = match p {
@@ -235,22 +253,38 @@ impl Aprendido {
             Pedal::Embrague => &[0x2_00C6],
             Pedal::FrenoDeMano => &[],
         };
-        ejes.iter().find(|e| propios.contains(&e.0)).map(|e| e.1)
+        ejes.iter().find(|e| propios.contains(&e.0)).map(|e| Recorrido { eje: e.0, suelto: 0.0, fondo: 1.0 })
     }
 }
+
+/// Un pedal suelto no vuelve siempre al mismo punto: se lo mira un rato y se guarda el valor más pisado.
+const ASENTAR: Duration = Duration::from_millis(400);
+const MIRAR_REPOSO: Duration = Duration::from_millis(1200);
 
 /// Aprende un pedal: hay que pisarlo a fondo y soltarlo.
 pub struct Aprendiz {
     base: Vec<(Eje, f32)>,
     mejor: Option<(Eje, f32)>,
+    /// Desde cuándo está suelto, y el valor más pisado desde que se asentó.
+    suelto: Option<(Instant, Option<f32>)>,
+}
+
+/// El de los dos más cercano al fondo.
+fn mas_pisado(a: Option<f32>, b: f32, fondo: f32) -> f32 {
+    a.filter(|a| (a - fondo).abs() < (b - fondo).abs()).unwrap_or(b)
 }
 
 impl Aprendiz {
     pub fn nuevo(ejes: &[(Eje, f32)]) -> Self {
-        Self { base: ejes.to_vec(), mejor: None }
+        Self { base: ejes.to_vec(), mejor: None, suelto: None }
     }
 
-    pub fn mirar(&mut self, ejes: &[(Eje, f32)]) -> Option<Recorrido> {
+    /// Ya se pisó y se soltó: falta que se quede quieto.
+    pub fn soltado(&self) -> bool {
+        self.suelto.is_some()
+    }
+
+    pub fn mirar(&mut self, ejes: &[(Eje, f32)], ahora: Instant) -> Option<Recorrido> {
         let base = |e: Eje| self.base.iter().find(|b| b.0 == e).map(|b| b.1);
         for (e, v) in ejes {
             // Hay ejes que valen cero hasta el primer movimiento: la base aparece tarde.
@@ -263,8 +297,40 @@ impl Aprendiz {
             }
         }
         let (e, fondo) = self.mejor?;
-        let (suelto, v) = (base(e)?, ejes.iter().find(|x| x.0 == e)?.1);
-        ((v - suelto).abs() < 0.15).then_some(Recorrido { eje: e, suelto, fondo })
+        let (b, v) = (base(e)?, ejes.iter().find(|x| x.0 == e)?.1);
+        if (v - b).abs() >= 0.15 {
+            self.suelto = None;
+            return None;
+        }
+        let (desde, visto) = self.suelto.get_or_insert((ahora, None));
+        let pasado = ahora.duration_since(*desde);
+        if pasado >= ASENTAR {
+            *visto = Some(mas_pisado(*visto, v, fondo));
+        }
+        (pasado >= MIRAR_REPOSO).then_some(Recorrido { eje: e, suelto: (*visto)?, fondo })
+    }
+}
+
+/// Vuelve a medir dónde descansan los pedales ya identificados, sin tener que pisarlos.
+pub struct Reposo {
+    desde: Instant,
+    l: Vec<(Pedal, Recorrido, Option<f32>)>,
+}
+
+impl Reposo {
+    pub fn nuevo(g: &Aprendido, ejes: &[(Eje, f32)], ahora: Instant) -> Self {
+        Self { desde: ahora, l: PEDALES.iter().filter_map(|(p, _)| Some((*p, g.recorrido(*p, ejes)?, None))).collect() }
+    }
+
+    pub fn mirar(&mut self, ejes: &[(Eje, f32)], ahora: Instant) -> Option<Vec<(Pedal, Recorrido)>> {
+        for (_, r, visto) in &mut self.l {
+            if let Some((_, v)) = ejes.iter().find(|e| e.0 == r.eje) {
+                *visto = Some(mas_pisado(*visto, *v, r.fondo));
+            }
+        }
+        // Uno que se está pisando no descansa ahí: queda como estaba.
+        let bueno = |r: &Recorrido, v: f32| ((v - r.suelto) / (r.fondo - r.suelto)).abs() < 0.3;
+        (ahora.duration_since(self.desde) >= MIRAR_REPOSO).then(|| self.l.iter().filter_map(|(p, r, v)| v.filter(|v| bueno(r, *v)).map(|v| (*p, Recorrido { suelto: v, ..*r }))).collect())
     }
 }
 
@@ -292,6 +358,7 @@ pub struct Vista {
     pub lista: Vec<Aparato>,
     pub buscado: bool,
     pub error: Option<String>,
+    pub prueba: Option<Prueba>,
     /// Último aviso que la ventana todavía no dibujó.
     avisado: Option<Instant>,
 }
@@ -306,6 +373,10 @@ impl Vista {
     /// Guarda lo leído y dice si hay que avisar a la ventana. Un volante puede mandar mil
     /// mensajes por segundo: con un aviso por dibujo alcanza, porque se dibuja lo último.
     fn anotar(&mut self, a: &Aparato) -> bool {
+        // Aunque no cambie nada: lo que se mide también es que se quede quieto.
+        if let Some(p) = self.prueba.as_mut().filter(|p| p.ruta == a.ruta) {
+            p.sumar(a, Instant::now());
+        }
         let Some(v) = self.lista.iter_mut().find(|v| v.ruta == a.ruta) else { return false };
         if v.ejes == a.ejes && v.apretados == a.apretados {
             return false;
@@ -326,6 +397,8 @@ impl Vista {
                 a.clone_from(v);
             }
         }
+        // Se desconectó a mitad de la prueba.
+        self.prueba = self.prueba.take().filter(|p| p.fase == Fase::Lista || l.iter().any(|a| a.ruta == p.ruta));
         let cambio = self.lista != l || !self.buscado;
         (self.lista, self.buscado) = (l, true);
         cambio
@@ -338,6 +411,21 @@ pub enum Orden {
     Giro(String, u16),
     Centrado(String, u8),
     Fuerza(String, u8),
+    Amortiguacion(String, u8),
+    Friccion(String, u8),
+    /// Un tirón suave hacia cada lado.
+    Probar(String),
+    /// Apaga todo lo que empuja o frena.
+    Soltar(String),
+}
+
+impl Orden {
+    fn ruta(&self) -> Option<&str> {
+        match self {
+            Orden::Activa(_) => None,
+            Orden::Giro(r, _) | Orden::Centrado(r, _) | Orden::Fuerza(r, _) | Orden::Amortiguacion(r, _) | Orden::Friccion(r, _) | Orden::Probar(r) | Orden::Soltar(r) => Some(r),
+        }
+    }
 }
 
 /// Descripción de los datos que manda un aparato.
@@ -453,18 +541,137 @@ fn ordenes_centrado(nivel: u8, momo: bool) -> Vec<[u8; 8]> {
     vec![[0, 0xFE, 0x0D, a, a, b, 0, 0], [0, 0x14, 0, 0, 0, 0, 0, 0]]
 }
 
+/// Efectos que quedan puestos en los clásicos. Usan las dos últimas de sus cuatro ranuras, las que un juego ocupa menos.
+/// Los dos solo frenan el movimiento: no pueden mover el volante.
+fn orden_amortiguar(nivel: u8) -> [u8; 8] {
+    if nivel == 0 {
+        return [0, 0x43, 0, 0, 0, 0, 0, 0];
+    }
+    let k = (nivel.min(100) as u16 * 15).div_ceil(100) as u8;
+    [0, 0x41, 0x0C, k, 0, k, 0, 0xFF]
+}
+
+fn orden_friccion(nivel: u8) -> [u8; 8] {
+    if nivel == 0 {
+        return [0, 0x83, 0, 0, 0, 0, 0, 0];
+    }
+    let k = (nivel.min(100) as u16 * 255 / 100) as u8;
+    [0, 0x81, 0x0E, k, k, 0xFF, 0, 0]
+}
+
+/// Fuerza de la prueba: un cuarto de la máxima.
+const TIRON: i32 = 25;
+const DURA_TIRON: Duration = Duration::from_millis(300);
+
+/// Empuje constante en la primera ranura, de -100 a 100. Con 0 se detiene.
+fn orden_empuje(nivel: i32) -> [u8; 8] {
+    if nivel == 0 {
+        return [0, 0x13, 0, 0, 0, 0, 0, 0];
+    }
+    [0, 0x11, 0x08, (0x80 + nivel.clamp(-100, 100) * 127 / 100) as u8, 0x80, 0, 0, 0]
+}
+
+const RESORTE: u8 = 0x06;
+const AMORTIGUAR: u8 = 0x07;
+const FRICCION: u8 = 0x08;
+const EMPIEZA_SOLO: u8 = 0x80;
+
+/// Efecto de resorte, amortiguación o fricción por HID++, sin límite de tiempo. `ranura` 0 pide una nueva.
+fn efecto(ranura: u8, tipo: u8, nivel: u8) -> [u8; 18] {
+    let n = nivel.min(100) as u32;
+    // El resorte, con la misma proporción que usa Linux: un cuarto de coeficiente por cada tope.
+    let (tope, coef) = if tipo == RESORTE { (n * 0x7FFF / 100, n * 0x1FFF / 100) } else { (0x7FFF, n * 0x7FFF / 100) };
+    let ([t0, t1], [c0, c1]) = ((tope as u16).to_be_bytes(), (coef as u16).to_be_bytes());
+    [ranura, tipo | EMPIEZA_SOLO, 0, 0, 0, 0, t0, t1, c0, c1, 0, 0, 0, 0, c0, c1, t0, t1]
+}
+
+/// Empuje constante por HID++, que el propio volante corta a los `ms`.
+fn empuje(nivel: i32, ms: u16) -> [u8; 14] {
+    let ([a, b], [t0, t1]) = (((nivel.clamp(-100, 100) * 0x7FFF / 100) as i16).to_be_bytes(), ms.to_be_bytes());
+    [0, EMPIEZA_SOLO, t0, t1, 0, 0, a, b, 0, 0, 0, 0, 0, 0]
+}
+
+/// Ranura de cada efecto puesto por la app, por volante y tipo.
+type Ranuras = BTreeMap<(String, u8), u8>;
+
 /// G920 y G923 de Xbox, por HID++.
 struct Hidpp {
     d: HidDevice,
+    /// Las otras partes del aparato: los mensajes de 64 bytes entran por una propia.
+    partes: Vec<HidDevice>,
     indice: u8,
 }
 
 impl Hidpp {
     fn abrir(api: &HidApi, pid: u16) -> Option<Self> {
-        api.device_list().filter(|d| d.vendor_id() == LOGITECH && d.product_id() == pid && d.usage_page() >= 0xFF00).find_map(|i| {
-            let mut h = Self { d: i.open_device(api).ok()?, indice: 0 };
+        let suyas = || api.device_list().filter(|d| d.vendor_id() == LOGITECH && d.product_id() == pid && d.usage_page() >= 0xFF00);
+        suyas().find_map(|i| {
+            let mut h = Self { d: i.open_device(api).ok()?, partes: Vec::new(), indice: 0 };
             h.indice = h.pedir(0, 0x01, &[0x81, 0x23])?[0];
+            h.partes = suyas().filter(|p| p.path() != i.path()).filter_map(|p| p.open_device(api).ok()).collect();
             (h.indice != 0).then_some(h)
+        })
+    }
+
+    /// Los efectos con más de 16 datos no entran en un mensaje normal.
+    fn pedir_largo(&self, funcion: u8, args: &[u8]) -> Option<u8> {
+        let mut m = [0; 64];
+        m[..4].copy_from_slice(&[0x12, 0xFF, self.indice, funcion]);
+        m[4..4 + args.len()].copy_from_slice(args);
+        let todas = || self.partes.iter().chain([&self.d]);
+        todas().find(|d| d.write(&m).is_ok())?;
+        let limite = Instant::now() + Duration::from_millis(600);
+        let mut b = [0; 64];
+        while Instant::now() < limite {
+            for d in todas() {
+                let n = d.read_timeout(&mut b, 20).unwrap_or(0);
+                if n >= 5 && b[1..4] == [0xFF, self.indice, funcion] {
+                    return Some(b[4]);
+                }
+                if n >= 5 && b[2] == 0xFF && b[3] == self.indice {
+                    return None;
+                }
+            }
+        }
+        None
+    }
+
+    /// Pone, cambia o quita un efecto que se queda en el volante.
+    fn poner(&self, ruta: &str, tipo: u8, nivel: u8, ranuras: &mut Ranuras) -> bool {
+        let clave = (ruta.to_string(), tipo);
+        if nivel == 0 {
+            // Uno puesto antes de abrir la app no se conoce: ese se va con «Quitar las fuerzas».
+            return ranuras.remove(&clave).is_none_or(|r| self.pedir(self.indice, 0x41, &[r]).is_some());
+        }
+        // Lo primero que se pone parte de cero, para no sumarse a lo que dejó una sesión anterior.
+        if !ranuras.keys().any(|k| k.0 == ruta) && !self.soltar() {
+            return false;
+        }
+        let Some(r) = self.pedir_largo(0x21, &efecto(ranuras.get(&clave).copied().unwrap_or(0), tipo, nivel)) else { return false };
+        if r != 0 {
+            ranuras.insert(clave, r);
+        }
+        r != 0
+    }
+
+    /// Borra todos los efectos. También puede volver al giro y la fuerza de fábrica: se reponen.
+    fn soltar(&self) -> bool {
+        let (giro, fuerza) = self.estado();
+        let bien = self.pedir(self.indice, 0x11, &[]).is_some();
+        if let Some(g) = giro {
+            self.giro(g);
+        }
+        if let Some(f) = fuerza {
+            self.fuerza(f);
+        }
+        bien
+    }
+
+    fn tirones(&self) -> bool {
+        [-TIRON, TIRON].into_iter().all(|n| {
+            let Some(r) = self.pedir(self.indice, 0x21, &empuje(n, DURA_TIRON.as_millis() as u16)) else { return false };
+            std::thread::sleep(DURA_TIRON + Duration::from_millis(100));
+            r[0] != 0 && self.pedir(self.indice, 0x41, &[r[0]]).is_some()
         })
     }
 
@@ -529,7 +736,8 @@ impl Control {
         } else {
             vec![]
         };
-        Self { vista: Arc::new(Mutex::new(Vista { lista, buscado: true, ..Default::default() })), tx: channel().0 }
+        let prueba = (cfg!(debug_assertions) && std::env::var("LUCKY_PRUEBA").is_ok()).then(|| crate::prueba_volante::ejemplo(&lista[1]));
+        Self { vista: Arc::new(Mutex::new(Vista { lista, prueba, buscado: true, ..Default::default() })), tx: channel().0 }
     }
 
     pub fn enviar(&self, o: Orden) {
@@ -561,28 +769,54 @@ fn buscar(api: &HidApi, viejos: &[Aparato]) -> Vec<Aparato> {
     r
 }
 
-fn escribir(api: &HidApi, a: &mut Aparato, o: &Orden) -> Result<(), String> {
+fn escribir(api: &HidApi, a: &mut Aparato, o: &Orden, ranuras: &mut Ranuras) -> Result<(), String> {
     let pid = u16::from_str_radix(&a.clave[5..], 16).unwrap_or(0);
     let mudo = || "El volante no aceptó el cambio. Si tienes G HUB abierto, ciérralo y prueba otra vez".to_string();
     match (a.ajuste, o) {
-        (Ajuste::Hidpp, Orden::Giro(..) | Orden::Fuerza(..)) => {
+        (Ajuste::Hidpp, _) => {
             let h = Hidpp::abrir(api, pid).ok_or_else(mudo)?;
             let bien = match o {
                 Orden::Giro(_, g) => h.giro(*g),
                 Orden::Fuerza(_, f) => h.fuerza(*f),
-                _ => false,
+                Orden::Centrado(_, n) => h.poner(&a.ruta, RESORTE, *n, ranuras),
+                Orden::Amortiguacion(_, n) => h.poner(&a.ruta, AMORTIGUAR, *n, ranuras),
+                Orden::Friccion(_, n) => h.poner(&a.ruta, FRICCION, *n, ranuras),
+                Orden::Probar(_) => h.tirones(),
+                Orden::Soltar(_) => {
+                    ranuras.retain(|k, _| k.0 != a.ruta);
+                    h.soltar()
+                }
+                Orden::Activa(_) => false,
             };
             (a.giro, a.fuerza) = h.estado();
             bien.then_some(()).ok_or_else(mudo)
         }
-        (Ajuste::Giro | Ajuste::Centrado, Orden::Centrado(..)) | (Ajuste::Giro, Orden::Giro(..)) => {
+        (Ajuste::Giro | Ajuste::Centrado, Orden::Centrado(..) | Orden::Probar(_) | Orden::Soltar(_)) | (Ajuste::Giro, Orden::Giro(..) | Orden::Amortiguacion(..) | Orden::Friccion(..)) => {
             let l = match o {
                 Orden::Giro(_, g) => vec![orden_giro(*g)],
                 Orden::Centrado(_, n) => ordenes_centrado(*n, matches!(pid, 0xC295 | 0xCA03)),
+                Orden::Amortiguacion(_, n) => vec![orden_amortiguar(*n)],
+                Orden::Friccion(_, n) => vec![orden_friccion(*n)],
+                // Detiene las cuatro ranuras y el centrado.
+                Orden::Soltar(_) => vec![[0, 0xF3, 0, 0, 0, 0, 0, 0], [0, 0xF5, 0, 0, 0, 0, 0, 0]],
                 _ => vec![],
             };
             let ruta = std::ffi::CString::new(a.ruta.as_str()).map_err(|_| mudo())?;
             let d = api.open_path(&ruta).map_err(|_| mudo())?;
+            if let Orden::Probar(_) = o {
+                let bien = [-TIRON, TIRON].into_iter().all(|n| {
+                    let bien = d.write(&orden_empuje(n)).is_ok();
+                    std::thread::sleep(DURA_TIRON);
+                    bien
+                });
+                // Estos no se detienen solos: si falla, se insiste.
+                let quieto = (0..5).any(|_| d.write(&orden_empuje(0)).is_ok() || { std::thread::sleep(Duration::from_millis(50)); false });
+                return match (bien, quieto) {
+                    (true, true) => Ok(()),
+                    (_, true) => Err(mudo()),
+                    _ => Err("El volante no respondió al detenerlo. Si sigue empujando, desconéctalo del USB".into()),
+                };
+            }
             l.iter().try_for_each(|m| d.write(m).map(drop)).map_err(|_| mudo())
         }
         _ => Err("Este modelo no admite el cambio".into()),
@@ -647,6 +881,7 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
     let Ok(mut aparatos) = Aparatos::nuevo() else { return };
     let mut activa = false;
     let mut lectores: BTreeMap<String, Lector> = BTreeMap::new();
+    let mut ranuras = Ranuras::new();
     let mut proxima = Instant::now();
     loop {
         let espera = if activa { proxima.saturating_duration_since(Instant::now()) } else { Duration::from_secs(3600) };
@@ -659,10 +894,10 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
                 }
             }
             Ok(o) => {
-                let (Orden::Giro(r, _) | Orden::Centrado(r, _) | Orden::Fuerza(r, _)) = &o else { continue };
-                let a = vista.lock().unwrap().lista.iter().find(|a| a.ruta == *r).cloned();
+                let Some(r) = o.ruta() else { continue };
+                let a = vista.lock().unwrap().lista.iter().find(|a| a.ruta == r).cloned();
                 if let Some(mut a) = a {
-                    let e = escribir(&aparatos.api, &mut a, &o).err();
+                    let e = escribir(&aparatos.api, &mut a, &o, &mut ranuras).err();
                     let mut v = vista.lock().unwrap();
                     v.error = e;
                     if let Some(x) = v.lista.iter_mut().find(|x| x.ruta == a.ruta) {
@@ -686,6 +921,8 @@ fn trabajar(rx: Receiver<Orden>, vista: Arc<Mutex<Vista>>, avisar: Avisar) {
             let viejos = vista.lock().unwrap().lista.clone();
             let l = buscar(&aparatos.api, &viejos);
             lectores.retain(|r, _| l.iter().any(|a| a.ruta == *r));
+            // Al desconectarse, el volante olvida sus efectos.
+            ranuras.retain(|k, _| l.iter().any(|a| a.ruta == k.0));
             cambio = vista.lock().unwrap().poner(l);
         }
         // Los que faltan abrir: nuevos, reconectados o que otro programa tenía tomados.
@@ -746,6 +983,20 @@ mod pruebas {
     }
 
     #[test]
+    fn fuerzas_de_logitech() {
+        assert_eq!(orden_amortiguar(100), [0, 0x41, 0x0C, 15, 0, 15, 0, 0xFF]);
+        assert_eq!((orden_amortiguar(1)[3], orden_amortiguar(0)[1]), (1, 0x43));
+        assert_eq!((orden_friccion(100), orden_friccion(0)[1]), ([0, 0x81, 0x0E, 255, 255, 0xFF, 0, 0], 0x83));
+        assert_eq!((orden_empuje(-25)[3], orden_empuje(25)[3], orden_empuje(0)[1]), (0x80 - 31, 0x80 + 31, 0x13));
+        assert_eq!((orden_empuje(-900)[3], orden_empuje(900)[3]), (1, 255));
+        // Centrado al máximo, igual que lo arma Linux: topes 7FFF y coeficientes 1FFF.
+        assert_eq!(efecto(0, RESORTE, 100), [0, 0x86, 0, 0, 0, 0, 0x7F, 0xFF, 0x1F, 0xFF, 0, 0, 0, 0, 0x1F, 0xFF, 0x7F, 0xFF]);
+        assert_eq!(efecto(3, AMORTIGUAR, 50)[..10], [3, 0x87, 0, 0, 0, 0, 0x7F, 0xFF, 0x3F, 0xFF]);
+        let e = empuje(-25, 300);
+        assert_eq!((e[1], &e[2..4], i16::from_be_bytes([e[6], e[7]])), (0x80, &[1, 0x2C][..], -8191));
+    }
+
+    #[test]
     fn un_aviso_por_dibujo() {
         let c = Control::simulado(true);
         let mut v = c.vista.lock().unwrap();
@@ -771,11 +1022,38 @@ mod pruebas {
     fn aprende_un_pedal() {
         // Suelto en 1, como en los Logitech; el volante se mueve un poco en el medio.
         let mut a = Aprendiz::nuevo(&[(EJE_X, 0.5), (0x1_0031, 1.0)]);
-        assert_eq!(a.mirar(&[(EJE_X, 0.6), (0x1_0031, 0.4)]), None);
-        assert_eq!(a.mirar(&[(EJE_X, 0.6), (0x1_0031, 0.02)]), None);
-        let r = a.mirar(&[(EJE_X, 0.6), (0x1_0031, 0.99)]).unwrap();
-        assert_eq!((r.eje, r.fondo), (0x1_0031, 0.02));
-        assert!((r.valor(0.02) - 1.0).abs() < 0.001 && r.valor(1.0) == 0.0);
+        let t = Instant::now();
+        let mut m = |v: f32, ms: u64| a.mirar(&[(EJE_X, 0.6), (0x1_0031, v)], t + Duration::from_millis(ms));
+        assert!([(0.4, 0), (0.02, 100), (0.9, 200), (0.95, 700), (0.93, 900), (0.98, 1300)].into_iter().all(|(v, ms)| m(v, ms).is_none()));
+        // Descansó entre 0,98 y 0,93: vale el más pisado, sin contar el 0,9 de cuando aún subía.
+        let r = m(0.97, 1500).unwrap();
+        assert_eq!((r.eje, r.suelto, r.fondo), (0x1_0031, 0.93, 0.02));
+        assert!(r.valor(0.02) == 1.0 && r.valor(1.0) == 0.0 && r.valor(0.93) == 0.0);
+    }
+
+    #[test]
+    fn embrague_en_cero() {
+        // Lo que ya estaba identificado, con un reposo que varía entre 2 y 6 %.
+        let e = 0x1_0035;
+        let mut g = Aprendido::default();
+        g.pedales.insert(Pedal::Embrague, Recorrido { eje: e, suelto: 1.0, fondo: 0.0 });
+        for v in [0.98, 0.97, 0.94] {
+            assert!(g.pedal(Pedal::Embrague, &[(e, v)]).unwrap() < 0.001);
+        }
+        assert!((g.pedal(Pedal::Embrague, &[(e, 0.5)]).unwrap() - 0.5).abs() < 0.03);
+        // Con más desvío, se vuelve a medir; uno pisado queda como estaba.
+        let t = Instant::now();
+        let mide = |v: [f32; 2]| {
+            let mut r = Reposo::nuevo(&g, &[], t);
+            assert!(r.mirar(&[(e, v[0])], t).is_none());
+            r.mirar(&[(e, v[1])], t + MIRAR_REPOSO).unwrap()
+        };
+        assert_eq!(mide([0.85, 0.9]), [(Pedal::Embrague, Recorrido { eje: e, suelto: 0.85, fondo: 0.0 })]);
+        assert!(mide([0.9, 0.2]).is_empty());
+        // Los que se identifican solos también se pueden medir.
+        let l = [(0x2_00C6, 0.12)];
+        let r = Reposo::nuevo(&Aprendido::default(), &l, t).mirar(&l, t + MIRAR_REPOSO).unwrap();
+        assert_eq!((r.len(), r[0].1.suelto), (1, 0.12));
     }
 
     /// La lectura de formatos contra los mouses conectados: solo pide su descripción a Windows.

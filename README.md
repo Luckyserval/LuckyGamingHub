@@ -17,7 +17,7 @@ Necesita Windows 10 u 11 de 64 bits.
 - **Auriculares:** ecualizador, micrófono y mezcla de los ASTRO A50 de 4.ª generación. También reconoce los de otras marcas de juego y comunes, como HyperX, Corsair, JBL, HECATE, Genius o Noga, y silencia tu propia voz en los que la reproducen y dejan controlarlo desde Windows.
 - **Mouse:** Logitech y Razer, con batería, DPI y botones según el modelo. De las demás marcas (Genius, HP, Dell, Trust y más), los botones.
 - **Teclado:** cambio de teclas, macros, prueba de velocidad y mapa de calor con cualquier marca.
-- **Volantes:** giro, pedales y cambios en vivo.
+- **Volantes:** giro, pedales y cambios en vivo, con una prueba guiada que arma un resumen para copiar. En varios Logitech, también giro máximo y force feedback: centrado, amortiguación y fricción.
 - **Tabletas gráficas:** 361 modelos de Wacom, Huion, XP-Pen, Gaomon, VEIKK y otras: área, presión, botones del lápiz, teclas y rueda, o los enlaces a su controlador oficial.
 - **Windows:** volumen de cada dispositivo de sonido y planes de energía.
 - **Temas:** tréboles y monedas de oro, servales, gatos negros, fennecs, chitas y uno personalizado, con los colores, el fondo y los dibujos que elijas.

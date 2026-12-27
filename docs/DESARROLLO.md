@@ -5,6 +5,7 @@ App de Windows en Rust para webcams USB (probada con la **Razer Kiyo**, `1532:0E
 - `src/camara.rs`: controles y video de cualquier webcam UVC (Media Foundation). Los perfiles se guardan por modelo.
 - `src/a50.rs`: protocolo HID de la base. Lee la advertencia del principio antes de cambiarlo.
 - `src/audio.rs`: salidas y micrófonos de Windows (Core Audio).
+- `src/prueba_volante.rs`: la prueba guiada de volantes y pedales, y su resumen.
 - `src/retorno.rs`: el micrófono que el propio auricular mezcla en la salida, buscado en `IDeviceTopology`.
 - `src/politica.rs`: «Escuchar», formato, mejoras y modo exclusivo, con la interfaz interna `IPolicyConfig` del panel de sonido (sin documentar: puede cambiar con Windows).
 - `src/raton.rs`: mouse Logitech G309 por HID++ (batería, DPI, frecuencia y botones), sin OpenLogi abierto. `src/acciones.rs`: qué hace cada botón. `src/fondo.rs`: proceso sin ventana (`--fondo`) que los mantiene con la app cerrada. Protocolo tomado de [OpenLogi](https://github.com/AprilNEA/OpenLogi) (Apache-2.0).
@@ -28,7 +29,7 @@ Ventana y teclado: `teclas::soltar_crudo` es necesario. La ventana (winit) regis
 
 Actualizaciones: `src/actualizar.rs` consulta la última versión de `Luckyserval/LuckyGamingHub` en GitHub. Para publicar: subir el número en `Cargo.toml`, correr `compilar.ps1` y crear la versión `vX.Y.Z` con los tres archivos de `F:\Compilacion\LuckyGamingHub\publicar`. La app se llamaba LuckyGamingHub: el repositorio y una copia del programa conservan ese nombre porque las versiones hasta la 1.1.1 no aceptan otro. Después, `cargo test publicada -- --ignored` baja lo publicado y lo comprueba.
 
-Opciones: `--simular-a50 [camaras|eq|mic|audio|opciones|raton|razer|teclado|macros|calor|velocidad|auriculares|sonido|estado|volantes|tabletas|configuracion|mezcla|base|conectar|energia]` (interfaz sin tocar ningún aparato; el tercer argumento es la clave del tema; con `LUCKY_FOTO=ruta` una compilación de desarrollo guarda la ventana y sale, aunque la pantalla no la muestre; `LUCKY_BAJAR=píxeles` baja la página de tabletas, `LUCKY_ESPERA=segundos` demora la foto y `LUCKY_RETORNO=1` muestra el retorno del micrófono aunque ningún aparato lo tenga), `--aplicar` (aplica el perfil de cada cámara y sale), `--diagnostico-camara`.
+Opciones: `--simular-a50 [camaras|eq|mic|audio|opciones|raton|razer|teclado|macros|calor|velocidad|auriculares|sonido|estado|volantes|tabletas|configuracion|mezcla|base|conectar|energia]` (interfaz sin tocar ningún aparato; el tercer argumento es la clave del tema; con `LUCKY_FOTO=ruta` una compilación de desarrollo guarda la ventana y sale, aunque la pantalla no la muestre; `LUCKY_BAJAR=píxeles` baja la página de tabletas o la de volantes, `LUCKY_PRUEBA=1` muestra una prueba de pedales terminada, `LUCKY_ESPERA=segundos` demora la foto y `LUCKY_RETORNO=1` muestra el retorno del micrófono aunque ningún aparato lo tenga), `--aplicar` (aplica el perfil de cada cámara y sale), `--diagnostico-camara`.
 
 El protocolo parte de [eh-fifty](https://github.com/tdryer/eh-fifty) y [astro-a50-control](https://github.com/demoriaan/astro-a50-control), ambos MIT. Proyecto independiente, sin relación con Razer, ASTRO, Logitech, Royal Kludge ni Redragon.
 
